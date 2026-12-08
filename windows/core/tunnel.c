@@ -106,6 +106,10 @@ typedef struct tunnel {
 	/* cfg->servers 를 푼 주소들. 지금 붙는 곳은 addrs[cur_server] 다. */
 	tunnel_addr_t addrs[TUNNEL_SERVERS_MAX];
 	int n_addrs;
+	/* 전체 터널(서버가 0.0.0.0/0 을 내려 줬다). pins 는 서버 주소마다 터널을 켜기 전의 길로 고정한 /32 다. */
+	int full;
+	MIB_IPFORWARD_ROW2 pins[TUNNEL_SERVERS_MAX];
+	int n_pins;
 	int cur_server;
 	uint8_t trbuf[2 + BUF_SIZE];
 	size_t trlen;
@@ -215,8 +219,7 @@ static int netcfg_usable(const net_config_t *c)
 
 /* 이 대역을 터널로 돌려도 되는가.
  *
- *   /0                모든 트래픽을 터널로 보내라는 뜻이다. 서버가 그런 값을 줄 일은
- *                     없지만(acl.c 의 acl_routes), 준다고 따르지는 않는다.
+ *   /0                전체 터널이다. 여기서 받지 않고 full_on 이 따로 건다.
  *   서버 주소를 덮는 대역  서버로 가는 UDP 가 터널로 들어간다. 터널 패킷을 싣고 가야
  *                     할 길이 터널 자신이 되어, 넣는 순간 연결이 끊긴다. */
 static int route_usable(const tunnel_t *t, const net_route_t *r)
@@ -378,12 +381,108 @@ static void route_row(const tunnel_t *t, const net_route_t *r, MIB_IPFORWARD_ROW
 	row->Protocol = MIB_IPPROTO_NETMGMT;
 }
 
+/* 기본 경로를 바꾸지 않고 둘로 나눠 덮는다. 더 긴 prefix 가 이기므로 원래 기본 경로는 그대로 남아,
+ * 터널을 내리면 따로 되돌릴 것이 없다. */
+static void half_routes(net_route_t half[2])
+{
+	half[0].addr = 0;
+	half[0].prefix_len = 1;
+	half[1].addr = htonl(0x80000000u);
+	half[1].prefix_len = 1;
+}
+
+static void full_off(tunnel_t *t)
+{
+	MIB_IPFORWARD_ROW2 row;
+	net_route_t half[2];
+	int i;
+
+	if (!t->full) {
+		return;
+	}
+	half_routes(half);
+	for (i = 0; i < 2; i++) {
+		route_row(t, &half[i], &row);
+		DeleteIpForwardEntry2(&row);
+	}
+	for (i = 0; i < t->n_pins; i++) {
+		DeleteIpForwardEntry2(&t->pins[i]);
+	}
+	t->n_pins = 0;
+	t->full = 0;
+	tlog(t, "[cfg] full tunnel off");
+}
+
+/* 서버로 가는 길을 지금의 길에 /32 로 고정한 뒤 나머지를 터널로 돌린다. 고정하지 못한 서버가 있으면
+ * 켜지 않는다. 그 서버로 가는 패킷이 터널로 들어가 연결이 끊긴다. */
+static void full_on(tunnel_t *t)
+{
+	char ib[INET_ADDRSTRLEN];
+	MIB_IPFORWARD_ROW2 best, row;
+	SOCKADDR_INET dst, src;
+	net_route_t half[2];
+	DWORD err;
+	int i;
+
+	t->n_pins = 0;
+	for (i = 0; i < t->n_addrs; i++) {
+		if (t->addrs[i].si_family != AF_INET) {
+			continue;
+		}
+		memset(&dst, 0, sizeof(dst));
+		dst.Ipv4.sin_family = AF_INET;
+		dst.Ipv4.sin_addr = t->addrs[i].Ipv4.sin_addr;
+		err = GetBestRoute2(NULL, 0, NULL, &dst, 0, &best, &src);
+		if (err != NO_ERROR || best.InterfaceLuid.Value == t->luid.Value) {
+			tlog(t, "[cfg] full tunnel not used: no route to the server %s outside the tunnel (%lu)",
+					ip4(dst.Ipv4.sin_addr.s_addr, ib), err);
+			goto undo;
+		}
+		InitializeIpForwardEntry(&row);
+		row.InterfaceLuid = best.InterfaceLuid;
+		row.DestinationPrefix.Prefix = dst;
+		row.DestinationPrefix.PrefixLength = 32;
+		row.NextHop = best.NextHop;
+		row.Metric = 0;
+		row.Protocol = MIB_IPPROTO_NETMGMT;
+		err = CreateIpForwardEntry2(&row);
+		if (err != NO_ERROR && err != ERROR_OBJECT_ALREADY_EXISTS) {
+			tlog(t, "[cfg] full tunnel not used: cannot pin the route to %s (%lu)",
+					ip4(dst.Ipv4.sin_addr.s_addr, ib), err);
+			goto undo;
+		}
+		t->pins[t->n_pins++] = row;
+	}
+
+	t->full = 1;
+	half_routes(half);
+	for (i = 0; i < 2; i++) {
+		route_row(t, &half[i], &row);
+		err = CreateIpForwardEntry2(&row);
+		if (err != NO_ERROR && err != ERROR_OBJECT_ALREADY_EXISTS) {
+			tlog(t, "[cfg] full tunnel not used: route %s/1 failed (%lu)", ip4(half[i].addr, ib), err);
+			full_off(t);
+			return;
+		}
+	}
+	tlog(t, "[cfg] full tunnel on (%d server routes pinned)", t->n_pins);
+	return;
+
+undo:
+	t->full = 1;
+	full_off(t);
+}
+
 static void route_add(tunnel_t *t, const net_route_t *r)
 {
 	char ib[INET_ADDRSTRLEN];
 	MIB_IPFORWARD_ROW2 row;
 	DWORD err;
 
+	if (r->prefix_len == 0) {
+		full_on(t);
+		return;
+	}
 	if (!route_usable(t, r)) {
 		tlog(t, "[cfg] route %s/%u ignored (%s)", ip4(r->addr, ib), r->prefix_len,
 				r->prefix_len == 0 ? "default route" : "it covers the server address");
@@ -405,6 +504,10 @@ static void route_delete(tunnel_t *t, const net_route_t *r)
 	char ib[INET_ADDRSTRLEN];
 	MIB_IPFORWARD_ROW2 row;
 
+	if (r->prefix_len == 0) {
+		full_off(t);
+		return;
+	}
 	if (!route_usable(t, r)) {
 		return;		/* 넣은 적이 없다 */
 	}
@@ -1557,6 +1660,12 @@ static void net_tick(tunnel_t *t, uint64_t now)
 
 	if (t->net_changed_ms && now - t->net_changed_ms >= NET_SETTLE_MSEC) {
 		t->net_changed_ms = 0;
+		/* 서버로 가는 /32 는 예전 네트워크의 게이트웨이를 가리킨다. 터널의 /1 을 잠깐 내리고 새 길로
+		 * 다시 고정한다 (그 사이의 패킷은 터널 밖으로 나갈 수 있다). */
+		if (t->full) {
+			full_off(t);
+			full_on(t);
+		}
 		/* 절전에서 깨어난 직후의 재핸드셰이크는 네트워크가 붙기 전이라 대개 실패한다.
 		 * 그 뒤에 네트워크가 생겼으면 30초를 마저 기다리지 않고 바로 다시 해 본다. */
 		if (t->hs_failed) {
@@ -2618,6 +2727,8 @@ int tunnel_run(const tunnel_config_t *cfg, HANDLE stop_event)
 
 out:
 	net_watch_stop(t);
+	/* 터널의 /1 은 어댑터와 함께 사라지지만, 서버로 가는 /32 는 다른 어댑터에 걸려 있다. */
+	full_off(t);
 	nrpt_clear(t);
 	secure_session_close(&session->secure);
 	if (t->sock != INVALID_SOCKET) {
