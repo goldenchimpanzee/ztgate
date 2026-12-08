@@ -234,6 +234,7 @@ server.registerTool('acl_set', {
 				groups: z.array(z.string()).optional().describe('group names from the token\'s groups claim'),
 			}).strict().optional().describe('allow rules only: who must be logged in on the session (a user token sent by the client, see README "user login"). Any one listed user or group is enough; at most 4 in total. A session with nobody logged in, or whose token has expired, does not match and the packet is denied; later rules are not tried. Rules without users keep working on the device alone.'),
 			tags: tags.optional().describe('which devices this rule is for, like src but by role: the rule applies only to a device carrying one of these tags; for other devices the rule is skipped and later rules are tried. Allowed on allow and deny rules.'),
+			full_tunnel: z.boolean().optional().describe('allow rules with dst "any" only: devices this rule applies to are told to send all their traffic into the tunnel (a default route), not just the allowed ranges. What may pass is still decided by the rules, top to bottom, so put deny rules for internal ranges above it.'),
 		}).strict()).min(1).max(1024),
 	},
 	annotations: DISRUPT,

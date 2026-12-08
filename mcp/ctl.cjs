@@ -698,7 +698,7 @@ function readAcl() {
 
 		if (tok.length >= 5) {
 			const rule = { src: tok[0], dst: tok[1], proto: tok[2], dport: tok[3], action: tok[4] };
-			const conds = tok.slice(5).filter((t) => !t.startsWith('tag='));
+			const conds = tok.slice(5).filter((t) => !t.startsWith('tag=') && t !== 'fulltunnel');
 			const tags = tok.slice(5).filter((t) => t.startsWith('tag=')).map((t) => t.slice(4));
 			const require = parseReq(conds.filter((t) => !isUserToken(t)));
 			const users = parseUsers(conds.filter(isUserToken));
@@ -714,6 +714,9 @@ function readAcl() {
 			/* 태그도 같다. 빠뜨리면 "eng 기기만"이던 규칙이 모든 기기의 것이 된다. */
 			if (tags.length > 0) {
 				rule.tags = tags;
+			}
+			if (tok.slice(5).includes('fulltunnel')) {
+				rule.full_tunnel = true;
 			}
 			rules.push(rule);
 		}
@@ -1396,9 +1399,16 @@ const COMMANDS = {
 
 			const tags = wantTags(r.tags, `rule ${i}: tags`);
 
+			if (r.full_tunnel !== undefined && typeof r.full_tunnel !== 'boolean') {
+				fail(`rule ${i}: full_tunnel must be a boolean`);
+			}
+			if (r.full_tunnel && (r.action !== 'allow' || r.dst !== 'any')) {
+				fail(`rule ${i}: full_tunnel is only for allow rules with dst any`);
+			}
+
 			const line = [r.src, r.dst, r.proto, dport, r.action, ...reqTokens(require),
 				...users.users.map((n) => `user=${n}`), ...users.groups.map((n) => `group=${n}`),
-				...tags.map((t) => `tag=${t}`)].join(' ');
+				...tags.map((t) => `tag=${t}`), ...(r.full_tunnel ? ['fulltunnel'] : [])].join(' ');
 
 			/* 서버는 이보다 긴 줄이 하나라도 있으면 ACL 파일 전체를 받지 않는다 (server/src/acl.c). */
 			if (Buffer.byteLength(line) > LINE_MAX - 1) {

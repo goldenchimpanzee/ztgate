@@ -720,6 +720,8 @@ def rule_line(rule):
     u = rule.get("users") or {}
     t += ["user=" + n for n in u.get("users", [])] + ["group=" + n for n in u.get("groups", [])]
     t += ["tag=" + n for n in rule.get("tags", [])]
+    if rule.get("full_tunnel"):
+        t.append("fulltunnel")
     return " ".join(str(x) for x in t)
 
 
@@ -736,7 +738,9 @@ def parse_rules(text):
         rule = {"src": tok[0], "dst": tok[1], "proto": tok[2], "dport": tok[3], "action": tok[4]}
         req, users, groups, tags = {}, [], [], []
         for t in tok[5:]:
-            if t in ("firewall=on", "antivirus=on", "disk=on"):
+            if t == "fulltunnel":
+                rule["full_tunnel"] = True
+            elif t in ("firewall=on", "antivirus=on", "disk=on"):
                 req[t.split("=")[0]] = True
             elif t.startswith("min-build=") and t[10:].isdigit():
                 req["min_build"] = int(t[10:])
@@ -773,6 +777,8 @@ def view_acl(c, csrf=None, draft=None):
             "".join('<span class="chip">@%s</span>' % e(n) for n in u.get("groups", []))
         req = rule.get("require") or rule.get("requirements")
         cond = (req_chips(req) if req else "") + who + (tag_chips(rule.get("tags")) if rule.get("tags") else "")
+        if rule.get("full_tunnel"):
+            cond += '<span class="chip" title="fulltunnel">전체 터널</span>'
         allow = rule.get("action") == "allow"
         rows.append('<tr><td class="muted">%d</td><td class="mono">%s</td><td class="mono">%s</td><td><span class="chip mono">%s</span>'
                     '</td><td class="mono">%s</td><td>%s</td><td>%s</td></tr>' % (
@@ -784,7 +790,7 @@ def view_acl(c, csrf=None, draft=None):
             '<label class="field"><span>규칙 (한 줄에 하나)</span>'
             '<textarea name="rules" rows="%d" spellcheck="false">%s</textarea></label>'
             '<p class="help">한 줄에 규칙 하나, 파일과 같은 모양: <code>출발지 목적지 프로토콜 포트 allow|deny '
-            '[firewall=on antivirus=on disk=on min-build=N user=이름 group=이름 tag=역할]</code>. 저장하면 서버가 '
+            '[firewall=on antivirus=on disk=on min-build=N user=이름 group=이름 tag=역할 fulltunnel]</code>. 저장하면 서버가 '
             '바로 다시 읽습니다. 맨 끝에 <code>any any any any deny</code> 를 두는 것을 잊지 마세요.</p>'
             '<button class="btn primary">저장하고 적용</button></form></div>') % (
         e(csrf), max(6, text.count("\n") + 3), e(text)) if csrf else ""
