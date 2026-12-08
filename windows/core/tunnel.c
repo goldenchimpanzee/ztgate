@@ -46,9 +46,26 @@
 static const GUID ADAPTER_GUID =
 	{ 0x6f1d2c4a, 0x8b3e, 0x4d57, { 0x9a, 0x21, 0x5c, 0x7e, 0x0b, 0x4f, 0xd3, 0x18 } };
 
+/* 진행 중인 핸드셰이크 한 번의 상태. 세션 키에는 내가 보낸 AUTH 의 바이트와 그때 쓴
+ * 일회용 키가 들어가므로 수락이 올 때까지 들고 있는다. */
+typedef struct handshake {
+	crypt_ecdh_t *ecdh;
+	uint8_t auth[AUTH_PACKET_LEN];
+	int auth_sent;
+} handshake_t;
+
 typedef struct session {
 	uint32_t idx;
 	secure_session_t secure;	/* 세션 키, 보낼 counter, 받은 counter 의 창 */
+	/* 키 교체 (proto.h 의 "세션 키의 수명", v10). 서버가 REKEY 를 보내면 열린 세션을 그대로 쓰면서
+	 * 핸드셰이크를 다시 한다 (rk, 이벤트 루프 안에서). 수락이 오면 지금의 키와 번호를 prev 로 옮기고,
+	 * prev 로는 prev_until_ms 까지 받기만 한다. */
+	handshake_t rk;
+	int rk_tries;			/* 0 이면 키 교체 중이 아니다 */
+	uint64_t rk_deadline_ms;
+	secure_session_t prev;
+	uint32_t prev_idx;
+	uint64_t prev_until_ms;
 	SOCKADDR_INET server;		/* IPv4 또는 IPv6, 포트까지 */
 	uint64_t last_rx_ms;
 	uint64_t last_tx_ms;
@@ -1235,14 +1252,6 @@ static void send_hs_request(tunnel_t *t)
 	hs_emit(t, TUNNEL_DIR_TX, &h, req, (int)sizeof(req), NULL, 0);
 }
 
-/* 진행 중인 핸드셰이크 한 번의 상태. 세션 키에는 내가 보낸 AUTH 의 바이트와 그때 쓴
- * 일회용 키가 들어가므로 수락이 올 때까지 들고 있는다. */
-typedef struct handshake {
-	crypt_ecdh_t *ecdh;
-	uint8_t auth[AUTH_PACKET_LEN];
-	int auth_sent;
-} handshake_t;
-
 static void hs_reset(handshake_t *hs)
 {
 	crypt_ecdh_free(hs->ecdh);
@@ -1377,6 +1386,15 @@ static int deny_verified(const tunnel_t *t, const handshake_t *hs, const uint8_t
 	return crypt_equal(want, body + 1, AUTH_MAC_LEN);
 }
 
+/* 키 교체를 그만두고 옛 키를 버린다. 처음부터 다시 핸드셰이크할 때 부른다. */
+static void rekey_clear(session_t *session)
+{
+	hs_reset(&session->rk);
+	session->rk_tries = 0;
+	secure_session_close(&session->prev);
+	session->prev_idx = 0;
+}
+
 /* ---- protocol ------------------------------------------------------------ */
 /*   C -> S  REQ_HANDSHAKE     "핸드셰이크를 하고 싶다" (누구인지는 아직 말하지 않는다)
  *   S -> C  CHALLENGE         "이 nonce 에 서명해 봐라. ID 는 이 공개키로 감싸라"
@@ -1400,6 +1418,7 @@ static int do_handshake(tunnel_t *t)
 	int n;
 
 	memset(&hs, 0, sizeof(hs));
+	rekey_clear(&t->session);
 
 	for (tries = 1; tries <= HS_RETRY; tries++) {
 		tlog(t, "[HS] request %d/%d", tries, HS_RETRY);
@@ -2125,6 +2144,137 @@ static void netcfg_refresh(tunnel_t *t, const uint8_t *body, int len, tunnel_pac
 	netcfg_apply(t);
 }
 
+/* ---- 키 교체 (v10) --------------------------------------------------------------
+ *
+ * do_handshake 와 같은 메시지, 같은 확인(send_hs_auth, accept_hs_response, deny_verified)이다.
+ * 다른 점은 둘이다. 기다리는 동안 돌아오지 않고 pump_udp 가 답을 넘겨 주므로 그동안에도 터널이
+ * 돈다. 그리고 수락이 와도 열린 세션을 닫지 않고 옛 키로 잠시 더 받는다. Linux 의
+ * session_rekey_* (client/src/session.c)와 같다. */
+
+static void rekey_start(tunnel_t *t)
+{
+	session_t *session = &t->session;
+
+	if (session->rk_tries != 0 || session->idx == 0) {
+		return;
+	}
+	hs_reset(&session->rk);
+	session->rk_tries = 1;
+	session->rk_deadline_ms = GetTickCount64() + HS_TIMEOUT_MSEC;
+	tlog(t, "[HS] the server asked for a new session key, re-keying (request 1/%d)", HS_RETRY);
+	send_hs_request(t);
+}
+
+/* 답이 없으면 REQ 를 다시 보내고, HS_RETRY 번이면 그만둔다 (서버가 다시 REKEY 를 보내거나, 늦으면
+ * DISCONNECT 로 끝낸다). 옛 키의 유예가 지나면 지운다. */
+static void rekey_tick(tunnel_t *t, uint64_t now)
+{
+	session_t *session = &t->session;
+
+	if (session->prev_idx != 0 && now >= session->prev_until_ms) {
+		secure_session_close(&session->prev);
+		session->prev_idx = 0;
+	}
+
+	if (session->rk_tries == 0 || now < session->rk_deadline_ms) {
+		return;
+	}
+	hs_reset(&session->rk);
+	if (session->rk_tries >= HS_RETRY) {
+		tlog(t, "[HS] no answer to the re-key, keeping the current session");
+		session->rk_tries = 0;
+		return;
+	}
+	session->rk_tries++;
+	session->rk_deadline_ms = now + HS_TIMEOUT_MSEC;
+	tlog(t, "[HS] re-key request %d/%d", session->rk_tries, HS_RETRY);
+	send_hs_request(t);
+}
+
+/* 키를 바꾸는 중에 온 CHALLENGE, RES_HANDSHAKE, 세션 번호 없는 DENY. */
+static void rekey_input(tunnel_t *t, uint8_t *res, int n, const msg_header_t *h)
+{
+	session_t *session = &t->session;
+	const uint8_t *body = res + sizeof(msg_header_t);
+	int body_len = n - (int)sizeof(msg_header_t);
+	secure_session_t old;
+	uint32_t old_idx;
+
+	if (session->rk_tries == 0) {
+		return;
+	}
+
+	switch (h->type) {
+	case MSG_TYPE_CHALLENGE:
+		if (body_len < CHALLENGE_PAYLOAD_LEN || session->rk.auth_sent) {
+			return;
+		}
+		hs_emit(t, TUNNEL_DIR_RX, h, res, n, NULL, 0);
+		if (t->cfg->has_server_pub &&
+				!crypt_equal(t->cfg->server_pub, body + AUTH_NONCE_LEN, VPN_PUB_LEN)) {
+			tlog(t, "[HS] the server's key is not the one this device enrolled with; ignoring that challenge");
+			return;
+		}
+		if (send_hs_auth(t, &session->rk, body) < 0) {
+			hs_reset(&session->rk);
+			session->rk_tries = 0;
+			return;
+		}
+		session->rk_deadline_ms = GetTickCount64() + HS_TIMEOUT_MSEC;
+		return;
+
+	case MSG_TYPE_DENY:
+		/* 확인되지 않는 거절은 버린다. 열린 세션이 그대로 있으니 기다릴 것이 없다. */
+		if (n < (int)DENY_HS_LEN || h->session_idx != 0 || !deny_verified(t, &session->rk, body)) {
+			return;
+		}
+		hs_emit(t, TUNNEL_DIR_RX, h, res, n, NULL, body[0]);
+		tlog(t, "[HS] re-key denied: %s", deny_reason_name(body[0]));
+		hs_reset(&session->rk);
+		session->rk_tries = 0;
+		session->denied = 1;
+		set_state(t, TUNNEL_STATE_DENIED);
+		return;
+
+	case MSG_TYPE_RES_HANDSHAKE:
+		if (!session->rk.auth_sent || h->session_idx == 0 || n < (int)RES_HS_MIN_LEN) {
+			return;
+		}
+		/* accept_hs_response 는 session->secure 에 새 키를 연다. 열린 세션의 키는 옆에 빼 둔다. */
+		old = session->secure;
+		old_idx = session->idx;
+		memset(&session->secure, 0, sizeof(session->secure));
+		if (accept_hs_response(t, &session->rk, res, n, h->session_idx) < 0) {
+			session->secure = old;
+			session->idx = old_idx;
+			tlog(t, "[HS] response did not verify, ignored");
+			return;
+		}
+		hs_emit(t, TUNNEL_DIR_RX, h, res, n, NULL, 0);
+		secure_session_close(&session->prev);
+		session->prev = old;
+		session->prev_idx = old_idx;
+		session->prev_until_ms = GetTickCount64() + REKEY_GRACE_SEC * 1000ull;
+		hs_reset(&session->rk);
+		session->rk_tries = 0;
+		tlog(t, "[HS] re-keyed idx=%08x -> %08x", old_idx, session->idx);
+
+		/* 새 설정은 keepalive 응답과 같이 다룬다 — 주소가 바뀌었으면 처음부터 다시 연다. */
+		if (t->want.tun_ip != t->applied.tun_ip || t->want.prefix_len != t->applied.prefix_len) {
+			t->readdress = 1;
+		}
+		else if (!net_config_equal(&t->want, &t->applied)) {
+			netcfg_apply(t);
+		}
+		/* 서버는 새 세션으로 무엇이든 받기 전까지 옛 키로 보낸다. 이것이 새 키를 받았다는 확인이다. */
+		send_keepalive(t);
+		return;
+
+	default:
+		return;
+	}
+}
+
 /* UDP -> TUN. 소켓 수신 큐를 모두 비운다. */
 static int pump_udp(tunnel_t *t)
 {
@@ -2163,7 +2313,16 @@ static int pump_udp(tunnel_t *t)
 		pkt.msg_type = msg_header.type;
 		pkt.session_idx = msg_header.session_idx;
 
-		if (msg_header.session_idx != session->idx) {
+		/* 키를 바꾸는 중의 핸드셰이크 답. 받아 둔 일회용 키로만 열리므로 위조된 것은 거기서 걸린다.
+		 * 화면에 올리는 것은 rekey_input 이 한다 (hs_emit). */
+		if (msg_header.type == MSG_TYPE_CHALLENGE || msg_header.type == MSG_TYPE_RES_HANDSHAKE ||
+				(msg_header.type == MSG_TYPE_DENY && msg_header.session_idx == 0)) {
+			rekey_input(t, packet, wire, &msg_header);
+			continue;
+		}
+
+		if (msg_header.session_idx != session->idx &&
+				(session->prev_idx == 0 || msg_header.session_idx != session->prev_idx)) {
 			tlog(t, "[drop] wrong session [%08x][%08x]", msg_header.session_idx, session->idx);
 			pkt.verdict = TUNNEL_DROP_WRONG_SESSION;
 			pkt_emit(t, &pkt);
@@ -2173,8 +2332,10 @@ static int pump_udp(tunnel_t *t)
 		/* 출발지 주소와 세션 번호는 위조할 수 있다. 여기까지 온 패킷이 정말 서버가 이
 		 * 세션에 보낸 것인지는 tag 가 말해 준다. 그 전에는 내용을 믿지 않고, 세션의
 		 * 상태도 바꾸지 않는다 — "서버가 살아 있다"는 표시(last_rx_ms)도 그 뒤에 한다.
-		 * 순서가 반대면 위조 패킷이 죽은 서버를 살아 있는 것처럼 보이게 한다. */
-		n = secure_open(&session->secure, packet, (size_t)wire, &counter);
+		 * 순서가 반대면 위조 패킷이 죽은 서버를 살아 있는 것처럼 보이게 한다. 키를 바꾼
+		 * 직후에는 옛 번호로 온 것을 옛 키로 연다. */
+		n = secure_open(msg_header.session_idx == session->idx ? &session->secure : &session->prev,
+				packet, (size_t)wire, &counter);
 		if (n < 0) {
 			tlog(t, "[drop] %s", n == SECURE_REPLAY ? "counter already seen" : "tag does not match");
 			pkt.verdict = (uint8_t)(n == SECURE_REPLAY ? TUNNEL_DROP_REPLAY : TUNNEL_DROP_BAD_TAG);
@@ -2182,7 +2343,11 @@ static int pump_udp(tunnel_t *t)
 			continue;
 		}
 
-		session->last_rx_ms = GetTickCount64();
+		/* REKEY 는 서버가 혼자 보낸다. 우리가 보낸 것이 서버에 닿는지는 말해 주지 않으므로 살아
+		 * 있다는 표시로 치지 않는다 — 치면 서버로 가는 길만 끊긴 동안 다시 핸드셰이크하지 못한다. */
+		if (msg_header.type != MSG_TYPE_REKEY) {
+			session->last_rx_ms = GetTickCount64();
+		}
 
 		/* 풀린 모습으로 다시 떠 둔다. */
 		pkt.has_counter = 1;
@@ -2227,6 +2392,11 @@ static int pump_udp(tunnel_t *t)
 						ip[0] == DISCONNECT_REKEY ? "new session key" : "closed");
 				t->server_closed = 1;
 				pkt_emit(t, &pkt);
+				continue;
+			case MSG_TYPE_REKEY:
+				/* 세션 키의 수명이 다했다 (v10). 세션을 그대로 쓰면서 핸드셰이크를 다시 한다. */
+				pkt_emit(t, &pkt);
+				rekey_start(t);
 				continue;
 			case MSG_TYPE_DATA:
 				break;
@@ -2594,6 +2764,7 @@ int tunnel_run(const tunnel_config_t *cfg, HANDLE stop_event)
 			t->net_changed_ms = now;
 		}
 		net_tick(t, now);
+		rekey_tick(t, now);
 
 		/* 다시 핸드셰이크하는 경우
 		 *  - 서버가 30초 동안 조용하다 (재시작했거나 세션이 만료됐다). 절전에서 깨어나면
@@ -2731,6 +2902,7 @@ out:
 	full_off(t);
 	nrpt_clear(t);
 	secure_session_close(&session->secure);
+	rekey_clear(session);
 	if (t->sock != INVALID_SOCKET) {
 		closesocket(t->sock);
 	}
