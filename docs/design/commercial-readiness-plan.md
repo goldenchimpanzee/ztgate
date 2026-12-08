@@ -71,7 +71,7 @@
 
 | 단계 | 상태 | 메모 |
 |---|---|---|
-| 1. 전체 터널 | 진행 중 | 서버 단위 끝(c1c3910~5e31373): ACL allow 규칙의 `fulltunnel` 이 0.0.0.0/0 을 내려 준다. 다음은 Windows 단위(`windows/core/tunnel.c` 의 `route_usable` 이 /0 을 버리는 곳), 그다음 Linux(`client/src/netcfg.c`), 그다음 서버 NAT 와 DNS 안내 문서. 끝나면 README 알려진 제약의 "모든 트래픽을 터널로 보내는 구성은 없습니다" 를 고친다 |
+| 1. 전체 터널 | 진행 중 | 서버 단위 끝(c1c3910~5e31373): ACL allow 규칙의 `fulltunnel` 이 0.0.0.0/0 을 내려 준다. Windows 단위 끝(68e9289): /32 고정 + /1 두 개, 빌드와 selftest 만 확인. **사용자 확인 필요**: 이 PC 에 MSI 를 설치(UAC)하고 fulltunnel 규칙으로 붙어 `route print` 와 외부 IP 가 서버 쪽인지 본다. 다음은 Linux(`client/src/netcfg.c`), 그다음 서버 NAT 와 DNS 안내 문서. 끝나면 README 알려진 제약의 "모든 트래픽을 터널로 보내는 구성은 없습니다" 를 고친다 |
 | 2. 끊김 없는 세션 키 교체 | 대기 | |
 | 3. 규모 한도를 실행할 때 정하기 | 대기 | |
 | 4. 도메인 이름으로 정하는 규칙 | 대기 | |
