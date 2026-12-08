@@ -39,15 +39,16 @@ SERVER = os.path.join(ROOT, "server", "bin", "vpn_server")
 PORT = int(next((a for a in sys.argv[1:] if a.isdigit()), 19000))
 # ZTGATE_WORKERS=N 이면 시험 서버를 -w N 으로 띄운다 (워커 여럿에서도 같은 판정이 나오는가).
 WORKERS = ["-w", os.environ["ZTGATE_WORKERS"]] if os.environ.get("ZTGATE_WORKERS") else []
-VERSION = 9
+VERSION = 10           # 보내는 헤더의 버전. v9 클라이언트를 흉내 낼 때만 잠시 바꾼다 (rekey_tests)
+VERSION_MIN = 9
 
-REQ_HANDSHAKE, RES_HANDSHAKE, DATA, KEEPALIVE, CHALLENGE, AUTH, DENY, ENROLL, LOGIN, DISCONNECT, VERSION_MSG = range(1, 12)
+REQ_HANDSHAKE, RES_HANDSHAKE, DATA, KEEPALIVE, CHALLENGE, AUTH, DENY, ENROLL, LOGIN, DISCONNECT, VERSION_MSG, REKEY = range(1, 13)
 DISCONNECT_CLIENT_EXIT, DISCONNECT_SERVER_SHUTDOWN = 1, 2
 DENY_UNKNOWN_DEVICE, DENY_BAD_AUTH, DENY_TUN_IP, DENY_POSTURE = range(1, 5)
 STATE_UNKNOWN, STATE_OFF, STATE_ON = range(3)
 TYPE_NAME = {RES_HANDSHAKE: "RES_HANDSHAKE", DATA: "DATA", KEEPALIVE: "KEEPALIVE",
              CHALLENGE: "CHALLENGE", DENY: "DENY", ENROLL: "ENROLL", LOGIN: "LOGIN",
-             DISCONNECT: "DISCONNECT", VERSION_MSG: "VERSION"}
+             DISCONNECT: "DISCONNECT", VERSION_MSG: "VERSION", REKEY: "REKEY"}
 
 HDR_LEN, PUB_LEN, TAG_LEN, MAC_LEN = 8, 64, 16, 32
 NONCE_LEN = 16
@@ -304,7 +305,7 @@ class Client:
         except socket.timeout:
             return None
         version, msg_type, _, idx = struct.unpack("!BBHI", self.raw[:HDR_LEN])
-        if idx != 0 and msg_type in (DATA, KEEPALIVE, DENY, ENROLL, LOGIN, DISCONNECT):
+        if idx != 0 and msg_type in (DATA, KEEPALIVE, DENY, ENROLL, LOGIN, DISCONNECT, REKEY):
             return msg_type, idx, unseal(self.raw)
         return msg_type, idx, self.raw[HDR_LEN:]
 
@@ -417,10 +418,11 @@ def handshake_tests():
           (c.send(header(REQ_HANDSHAKE) + DEV_ID), c.recv())[1], "no response")
     c.send(struct.pack("!BBHI", 8, REQ_HANDSHAKE, 0, 0) + DEV_ID)
     check("previous protocol version (v8): told the range", c.recv(), "VERSION")
-    expect("...as header v9 | min 9 | max 9, no bigger than the request",
-           (c.raw[:2], c.raw[HDR_LEN:], len(c.raw) <= HDR_LEN + len(DEV_ID)), (bytes([VERSION, VERSION_MSG]), bytes([9, 9]), True))
-    c.send(struct.pack("!BBHI", 10, REQ_HANDSHAKE, 0, 0) + bytes(REQ_LEN))
-    check("a newer protocol version (v10): told the range", c.recv(), "VERSION")
+    expect("...as header v10 | min 9 | max 10, no bigger than the request",
+           (c.raw[:2], c.raw[HDR_LEN:], len(c.raw) <= HDR_LEN + len(DEV_ID)),
+           (bytes([VERSION, VERSION_MSG]), bytes([VERSION_MIN, VERSION]), True))
+    c.send(struct.pack("!BBHI", 11, REQ_HANDSHAKE, 0, 0) + bytes(REQ_LEN))
+    check("a newer protocol version (v11): told the range", c.recv(), "VERSION")
     c.send(struct.pack("!BBHI", 8, AUTH, 0, 0) + bytes(AUTH_LEN))
     check("another version's AUTH: not read, no answer", c.recv(), "no response")
     r = c.request()
@@ -1045,7 +1047,7 @@ class TcpClient(Client):
         except (socket.timeout, ConnectionError):
             return None
         version, msg_type, _, idx = struct.unpack("!BBHI", self.raw[:HDR_LEN])
-        if idx != 0 and msg_type in (DATA, KEEPALIVE, DENY, ENROLL, LOGIN, DISCONNECT):
+        if idx != 0 and msg_type in (DATA, KEEPALIVE, DENY, ENROLL, LOGIN, DISCONNECT, REKEY):
             return msg_type, idx, unseal(self.raw)
         return msg_type, idx, self.raw[HDR_LEN:]
 
@@ -1988,12 +1990,92 @@ def shutdown_tests(path):
 
 
 def rekey_tests(path):
-    """세션 키의 수명(-L)이 다하면 서버가 DISCONNECT(REKEY) 로 세션을 끝내고, 다시 핸드셰이크한
-    세션은 새 번호와 새 키로 열리는가. 이전 세션의 키로 감싼 패킷은 더 이상 받지 않는가."""
+    """세션 키의 수명(-L)이 다했을 때 (proto.h 의 "세션 키의 수명").
+
+    v9 클라이언트: 서버가 DISCONNECT(REKEY) 로 세션을 끝내고, 다시 핸드셰이크한 세션은 새 번호와
+    새 키로 열린다. 이전 세션의 키로 감싼 패킷은 더 이상 받지 않는다.
+    v10 클라이언트: 서버가 세션을 끝내지 않고 REKEY 를 보낸다. 다시 핸드셰이크하는 동안과 그 뒤
+    REKEY_GRACE_SEC 동안 옛 세션도 받고, 서버는 새 세션으로 무엇이든 받기 전까지 옛 키로 보낸다."""
+    global VERSION
+    VERSION = 9
+    try:
+        srv = rekey_v9_tests(path)
+    finally:
+        VERSION = 10
+    srv.stop()
+    rekey_v10_tests(path).stop()
+    return srv
+
+
+def rekey_v10_tests(path):
+    GRACE = 10
+    srv = Server(path, opts=["-L", "3"])
+    c = Client()
+
+    def answer(pkt):
+        """pkt 를 보내고 온 답 (REKEY 는 건너뛴다). (종류, 세션 번호) 또는 None."""
+        c.send(pkt)
+        for _ in range(3):
+            r = c.recv()
+            if r is None or r[0] != REKEY:
+                return r and (TYPE_NAME.get(r[0], r[0]) if r[2] is not None else "bad tag", r[1])
+        return None
+
+    idx = session(c)
+    expect("rekey v10: the accept is in the client's version", c.raw[0], 10)
+    old = SESSIONS[idx][:]
+    r = None
+    for _ in range(6):
+        r = c.recv()
+        if r is not None and r[0] in (REKEY, DISCONNECT):
+            break
+    expect("rekey v10: the server asks to re-key instead of ending the session",
+           r and (TYPE_NAME.get(r[0]), r[1] == idx, r[2]), ("REKEY", True, b""))
+    expect("rekey v10: the old session still answers before the new handshake",
+           answer(keepalive(idx)), ("KEEPALIVE", idx))
+
+    new = session(c)
+    expect("rekey v10: the handshake opens a new session number", new != idx, True)
+    expect("rekey v10: ...with new keys", SESSIONS[new][0] != old[0] and SESSIONS[new][1] != old[1], True)
+    expect("rekey v10: until the new session is used, the server still sends with the old key",
+           answer(keepalive(idx)), ("KEEPALIVE", idx))
+    expect("rekey v10: the first packet on the new session is answered on it",
+           answer(keepalive(new)), ("KEEPALIVE", new))
+    expect("rekey v10: the old session is still received for a while (answer on the new one)",
+           answer(keepalive(idx)), ("KEEPALIVE", new))
+
+    # RES 를 잃은 키 교체: 다음 REKEY 에 받은 새 세션을 쓰지 않고 다시 핸드셰이크하면, 서버는
+    # 확인되지 않은 쪽을 버리고 확인된 세션을 옛 것으로 둔다.
+    r = None
+    for _ in range(6):
+        r = c.recv()
+        if r is not None and r[0] in (REKEY, DISCONNECT):
+            break
+    expect("rekey v10: the next lifetime asks again on the new session",
+           r and (TYPE_NAME.get(r[0]), r[1] == new), ("REKEY", True))
+    lost = session(c)
+    again = session(c)
+    expect("rekey v10: a new session that was never used is dropped by the next handshake",
+           answer(keepalive(lost)), None)
+    expect("rekey v10: ...while the confirmed session keeps working", answer(keepalive(new)), ("KEEPALIVE", new))
+    expect("rekey v10: ...and the latest handshake opens", answer(keepalive(again)), ("KEEPALIVE", again))
+
+    time.sleep(GRACE + 1.5)
+    r = answer(keepalive(new))
+    expect("rekey v10: after the grace period the old key is gone",
+           r if r and r[1] == new else None, None)
+    expect("rekey v10: the session goes on under the latest key", answer(keepalive(again)), ("KEEPALIVE", again))
+    closes = [e for e in srv.events() if e["event"] == "session_close"]
+    expect("rekey v10: no session was closed", closes, [])
+    return srv
+
+
+def rekey_v9_tests(path):
     DISCONNECT_REKEY = 3
     srv = Server(path, opts=["-L", "2"])
     c = Client()
     idx = session(c)
+    expect("rekey v9: a v9 client is answered in v9", c.raw[0], 9)
     old = SESSIONS[idx][:]
 
     r = None
@@ -2019,7 +2101,6 @@ def rekey_tests(path):
 
     reasons = [e["reason"] for e in srv.events() if e["event"] == "session_close" and e.get("session") == "%08x" % idx]
     expect("rekey: audited as rekey", reasons, ["rekey"])
-    srv.stop()
     return srv
 
 

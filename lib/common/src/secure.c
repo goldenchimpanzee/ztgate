@@ -363,7 +363,7 @@ int secure_seal(secure_session_t *s, uint8_t type, uint32_t session_idx,
 	}
 
 	memset(&h, 0, sizeof(h));
-	h.version = PROTOCOL_VERSION;
+	h.version = s->version != 0 ? s->version : PROTOCOL_VERSION;
 	h.type = type;
 	h.session_idx = session_idx;
 	d.counter = s->tx_counter++;

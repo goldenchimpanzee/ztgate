@@ -79,7 +79,17 @@ static void release(int32_t slot)
 {
 	index_del(slot);
 	secure_session_close(&peers[slot].secure);
+	secure_session_close(&peers[slot].prev);
+	peers[slot].prev_idx = 0;
 	peers[slot].used = 0;
+}
+
+static void prev_close(peer_t *peer)
+{
+	secure_session_close(&peer->prev);
+	peer->prev_idx = 0;
+	peer->tx_prev = 0;
+	peer->prev_until = 0;
 }
 
 static const char *ip4(struct in_addr a, char *dst)
@@ -127,11 +137,69 @@ peer_t *peer_find_idx(uint32_t idx)
 		return NULL;
 	}
 
-	if (!peers[slot].used || peers[slot].session_idx != idx){
+	if (!peers[slot].used ||
+			(peers[slot].session_idx != idx && (peers[slot].prev_idx == 0 || peers[slot].prev_idx != idx))) {
 		return NULL;
 	}
 
 	return &peers[slot];
+}
+
+int peer_rekey(peer_t *peer)
+{
+	uint32_t idx;
+
+	idx = make_idx((int32_t)(peer - peers));
+	if (idx == 0) {
+		return -1;
+	}
+
+	if (peer->tx_prev) {
+		secure_session_close(&peer->secure);
+	} else {
+		prev_close(peer);
+		peer->prev = peer->secure;
+		peer->prev_idx = peer->session_idx;
+		memset(&peer->secure, 0, sizeof(peer->secure));
+	}
+	peer->session_idx = idx;
+	peer->tx_prev = 1;
+	peer->prev_until = 0;
+	peer->rekey_at = 0;
+	peer->rekey_sent = 0;
+	/* keepalive 의 순서는 세션의 counter 로 따진다. 새 세션은 0 부터 센다. */
+	peer->ka_seen = 0;
+	peer->ka_counter = 0;
+	peer->established_at = mono_now();
+
+	return 0;
+}
+
+int peer_open(peer_t *peer, uint32_t idx, uint8_t *pkt, size_t len, uint64_t *counter, int *prev)
+{
+	int n;
+
+	*prev = peer->prev_idx != 0 && idx == peer->prev_idx;
+	if (*prev) {
+		return secure_open(&peer->prev, pkt, len, counter);
+	}
+
+	n = secure_open(&peer->secure, pkt, len, counter);
+	if (n >= 0 && peer->tx_prev) {
+		peer->tx_prev = 0;
+		peer->prev_until = mono_now() + REKEY_GRACE_SEC;
+	}
+
+	return n;
+}
+
+int peer_seal(peer_t *peer, uint8_t type, uint8_t *pkt, size_t cap, size_t payload_len)
+{
+	if (peer->tx_prev) {
+		return secure_seal(&peer->prev, type, peer->prev_idx, pkt, cap, payload_len);
+	}
+
+	return secure_seal(&peer->secure, type, peer->session_idx, pkt, cap, payload_len);
 }
 
 void peer_check_expired(void) {
@@ -153,6 +221,12 @@ void peer_check_expired(void) {
 				audit_session_close(&peers[i], "expired");
 				printf("[peer] expire inner ip[%s] idx=%08x\n",ip4(peers[i].inner, dst), peers[i].session_idx);
 				release(i);
+				continue;
+			}
+			/* 새 세션이 확인되고 REKEY_GRACE_SEC 가 지났다. 늦게 온 옛 패킷을 더 받지 않는다. */
+			if (peers[i].prev_idx != 0 && !peers[i].tx_prev && now >= peers[i].prev_until) {
+				printf("[peer] %s: old key of idx=%08x removed\n", ip4(peers[i].inner, dst), peers[i].prev_idx);
+				prev_close(&peers[i]);
 			}
 		}
 	}
@@ -246,6 +320,17 @@ int peer_drop_if(int (*due)(const peer_t *peer, void *arg),
 	}
 
 	return n;
+}
+
+void peer_each(void (*fn)(peer_t *peer, void *arg), void *arg)
+{
+	int32_t i;
+
+	for (i = 0; i < MAX_PEERS; i++) {
+		if (peers[i].used) {
+			fn(&peers[i], arg);
+		}
+	}
 }
 
 void peer_init(void)

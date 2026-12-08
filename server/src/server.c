@@ -240,7 +240,7 @@ static void relay_to_connector(int32_t sock, const device_t *conn_dev, uint8_t *
 	}
 
 	PEER_LOCK(conn);
-	len = secure_seal(&conn->secure, MSG_TYPE_DATA, conn->session_idx, packet, cap, (size_t)n);
+	len = peer_seal(conn, MSG_TYPE_DATA, packet, cap, (size_t)n);
 	if (len >= 0) {
 		conn->tx_packets++;
 		conn->tx_bytes += (uint64_t)n;
@@ -306,7 +306,7 @@ static int relay_from_connector(int32_t sock, peer_t *conn, const device_t *conn
 	PEER_LOCK(to);
 	to->tx_packets++;
 	to->tx_bytes += (uint64_t)n;
-	len = secure_seal(&to->secure, MSG_TYPE_DATA, to->session_idx, packet, cap, (size_t)n);
+	len = peer_seal(to, MSG_TYPE_DATA, packet, cap, (size_t)n);
 	dst_addr = to->outer;
 	dst_len = to->outer_len;
 	PEER_UNLOCK(to);
@@ -329,7 +329,7 @@ static int relay_from_connector(int32_t sock, peer_t *conn, const device_t *conn
  * 거절에만 줄 수 있다. 그 전에는 상대가 그 기기인지 모르고, 틀린 키로 온 상대에게는
  * 우리가 만든 mac 이 어차피 맞지 않는다. 그때는 0 으로 채워 보낸다 — 클라이언트는 mac 이
  * 맞는 거절만 서버의 답으로 믿고, 맞지 않는 것은 다른 답이 오지 않을 때에만 받아들인다. */
-static void send_deny(int32_t sock, const net_ep_t *dst, socklen_t dstlen,
+static void send_deny(int32_t sock, const net_ep_t *dst, socklen_t dstlen, uint8_t version,
 		uint8_t reason, const device_t *dev, const uint8_t *auth_mac)
 {
 	uint8_t res[DENY_HS_LEN];
@@ -338,7 +338,7 @@ static void send_deny(int32_t sock, const net_ep_t *dst, socklen_t dstlen,
 
 	memset(res, 0, sizeof(res));
 	memset(&msg_header, 0, sizeof(msg_header));
-	msg_header.version = PROTOCOL_VERSION;
+	msg_header.version = version;
 	msg_header.type = MSG_TYPE_DENY;
 
 	off = msg_encode(res, sizeof(res), &msg_header);
@@ -374,7 +374,7 @@ static void send_disconnect(peer_t *peer, void *arg)
 	int n;
 
 	res[PKT_HDR_LEN] = ctx->reason;
-	n = secure_seal(&peer->secure, MSG_TYPE_DISCONNECT, peer->session_idx, res, sizeof(res), 1);
+	n = peer_seal(peer, MSG_TYPE_DISCONNECT, res, sizeof(res), 1);
 	if (n < 0) {
 		return;
 	}
@@ -385,17 +385,64 @@ static void send_disconnect(peer_t *peer, void *arg)
 
 /* 키를 바꿀 때가 된 세션 (proto.h 의 "세션 키의 수명"). 등록용 세션은 몇 초면 끝나고
  * 터널을 나르지 않으므로 보지 않는다. */
-static int rekey_due(const peer_t *peer, void *arg)
+static int rekey_due(const peer_t *peer, time_t now)
 {
-	const disconnect_ctx_t *ctx = arg;
-
 	return !peer->enroll &&
-		(ctx->now - peer->established_at >= session_lifetime ||
+		(now - peer->established_at >= session_lifetime ||
 		 peer->secure.tx_counter >= REKEY_AFTER_PACKETS ||
 		 peer->secure.rx_max >= REKEY_AFTER_PACKETS);
 }
 
-/* 1초에 한 번. 키를 바꿀 때가 된 세션을 끝내고 클라이언트가 새 키로 다시 열게 한다. */
+/* 끊고 다시 열게 할 세션: 키를 바꿀 때가 된 v9 세션, 그리고 v10 세션 중 REKEY 를 보낸 지
+ * 또는 새 키를 연 지 REKEY_TIMEOUT_SEC 가 지나도록 새 세션이 확인되지 않은 것. */
+static int rekey_overdue(const peer_t *peer, void *arg)
+{
+	const disconnect_ctx_t *ctx = arg;
+
+	if (peer->enroll) {
+		return 0;
+	}
+	if (peer->version < PROTOCOL_VERSION_REKEY) {
+		return rekey_due(peer, ctx->now);
+	}
+
+	return (peer->rekey_at != 0 && ctx->now - peer->rekey_at >= REKEY_TIMEOUT_SEC) ||
+		(peer->tx_prev && ctx->now - peer->established_at >= REKEY_TIMEOUT_SEC);
+}
+
+/* v10 세션에는 끊지 않고 REKEY 를 보낸다. 잃을 수 있으므로 새 키가 열릴 때까지
+ * KEEPALIVE_INTERVAL_SEC 마다 다시 보낸다. */
+static void send_rekey(peer_t *peer, void *arg)
+{
+	const disconnect_ctx_t *ctx = arg;
+	uint8_t res[PKT_OVERHEAD];
+	char ib[INET_ADDRSTRLEN];
+	int n;
+
+	if (peer->version < PROTOCOL_VERSION_REKEY || !rekey_due(peer, ctx->now)) {
+		return;
+	}
+	if (peer->rekey_sent != 0 && ctx->now - peer->rekey_sent < KEEPALIVE_INTERVAL_SEC) {
+		return;
+	}
+	if (peer->rekey_at == 0) {
+		peer->rekey_at = ctx->now;
+		printf("[peer] %s reached the key lifetime, asked to re-key idx=%08x\n",
+				ip_str(peer->inner, ib), peer->session_idx);
+	}
+	peer->rekey_sent = ctx->now;
+
+	n = peer_seal(peer, MSG_TYPE_REKEY, res, sizeof(res), 0);
+	if (n < 0) {
+		return;
+	}
+	if (net_send(ctx->sock, res, n, &peer->outer, peer->outer_len) < 0) {
+		perror("sendto rekey");
+	}
+}
+
+/* 1초에 한 번. 키를 바꿀 때가 된 세션에 REKEY 를 보내고, 늦은 세션은 끝내 클라이언트가
+ * 처음부터 새 키로 다시 열게 한다. */
 static void rekey_tick(int32_t sock)
 {
 	static time_t checked_at = -1;
@@ -407,10 +454,11 @@ static void rekey_tick(int32_t sock)
 	}
 	checked_at = ctx.now;
 
-	n = peer_drop_if(rekey_due, send_disconnect, &ctx, "rekey");
+	n = peer_drop_if(rekey_overdue, send_disconnect, &ctx, "rekey");
 	if (n > 0) {
 		printf("[peer] %d session(s) reached the key lifetime, asked to re-handshake\n", n);
 	}
+	peer_each(send_rekey, &ctx);
 }
 
 /* ---- ACL 이 막은 패킷에 답하기 ---------------------------------------------------
@@ -501,7 +549,7 @@ static void send_prohibited(int32_t sock, peer_t *peer, const uint8_t *orig, int
 	icmp[2] = (uint8_t)(sum >> 8);
 	icmp[3] = (uint8_t)sum;
 
-	n = secure_seal(&peer->secure, MSG_TYPE_DATA, peer->session_idx, pkt, sizeof(pkt), (size_t)total);
+	n = peer_seal(peer, MSG_TYPE_DATA, pkt, sizeof(pkt), (size_t)total);
 	if (n < 0) {
 		return;
 	}
@@ -522,7 +570,7 @@ static void send_session_deny(int32_t sock, peer_t *peer, const net_ep_t *dst,
 	int n;
 
 	res[PKT_HDR_LEN] = reason;
-	n = secure_seal(&peer->secure, MSG_TYPE_DENY, peer->session_idx, res, sizeof(res), 1);
+	n = peer_seal(peer, MSG_TYPE_DENY, res, sizeof(res), 1);
 	if (n < 0) {
 		return;
 	}
@@ -735,14 +783,15 @@ static void handle_request(int32_t sock, const uint8_t *packet, int32_t n,
 	msg_header_t msg_header;
 	int32_t off;
 
-	(void)packet;
 	if (n < (int32_t)(sizeof(msg_header_t) + REQ_HS_PAYLOAD_LEN)) {
 		LOG_LIMITED(LOG_HS, "[HS] short request (%d bytes)\n", n);
 		return;
 	}
 
+	/* 요청의 버전(헤더의 첫 바이트, udp_in 이 범위를 봤다)으로 답한다. 이전 버전의 클라이언트는
+	 * 자기 버전이 아닌 답을 버린다. */
 	memset(&msg_header, 0, sizeof(msg_header));
-	msg_header.version = PROTOCOL_VERSION;
+	msg_header.version = packet[0];
 	msg_header.type = MSG_TYPE_CHALLENGE;
 
 	off = msg_encode(res, sizeof(res), &msg_header);
@@ -798,7 +847,7 @@ static int open_session(peer_t *peer, const device_t *dev, const uint8_t *auth, 
 	}
 
 	memset(&msg_header, 0, sizeof(msg_header));
-	msg_header.version = PROTOCOL_VERSION;
+	msg_header.version = peer->version;
 	msg_header.type = MSG_TYPE_RES_HANDSHAKE;
 	msg_header.session_idx = peer->session_idx;
 	msg_encode(res, cap, &msg_header);
@@ -819,6 +868,7 @@ static int open_session(peer_t *peer, const device_t *dev, const uint8_t *auth, 
 			crypt_sha256(dev->key, sizeof(dev->key), peer->key_hash) < 0) {
 		goto out;
 	}
+	peer->secure.version = peer->version;
 
 	len = secure_res_seal(keys.res, res, cap, (size_t)cfg_len);
 
@@ -875,6 +925,7 @@ static void handle_auth(int32_t sock, const uint8_t *packet, int32_t n,
 	uint8_t *id = plain;
 	const uint8_t *body = packet + sizeof(msg_header_t);
 	const uint8_t *auth_mac = body + AUTH_OFF_MAC;
+	const uint8_t version = packet[0];	/* udp_in 이 범위를 봤다. mac 이 덮는다 */
 	posture_report_t posture;
 	uint64_t issued;
 	struct in_addr tun_ip;
@@ -896,14 +947,14 @@ static void handle_auth(int32_t sock, const uint8_t *packet, int32_t n,
 		LOG_LIMITED(LOG_HS, "[HS] auth with a stale or foreign nonce\n");
 		memset(id, 0, DEVICE_ID_LEN);
 		audit_auth_denied(id, src, DENY_BAD_AUTH);
-		send_deny(sock, src, srclen, DENY_BAD_AUTH, NULL, NULL);
+		send_deny(sock, src, srclen, version, DENY_BAD_AUTH, NULL, NULL);
 		return;
 	}
 	if (!pre->opened) {
 		LOG_LIMITED(LOG_HS, "[HS] auth whose device id does not open\n");
 		memset(id, 0, DEVICE_ID_LEN);
 		audit_auth_denied(id, src, DENY_BAD_AUTH);
-		send_deny(sock, src, srclen, DENY_BAD_AUTH, NULL, NULL);
+		send_deny(sock, src, srclen, version, DENY_BAD_AUTH, NULL, NULL);
 		return;
 	}
 	memcpy(plain, pre->plain, sizeof(plain));
@@ -916,7 +967,7 @@ static void handle_auth(int32_t sock, const uint8_t *packet, int32_t n,
 	if (dev == NULL) {
 		LOG_LIMITED(LOG_HS, "[HS] unknown device %s\n", device_id_str(id, ids));
 		audit_auth_denied(id, src, DENY_UNKNOWN_DEVICE);
-		send_deny(sock, src, srclen, DENY_UNKNOWN_DEVICE, NULL, NULL);
+		send_deny(sock, src, srclen, version, DENY_UNKNOWN_DEVICE, NULL, NULL);
 		return;
 	}
 	device_id_str(dev->id, ids);
@@ -935,7 +986,7 @@ static void handle_auth(int32_t sock, const uint8_t *packet, int32_t n,
 			!crypt_equal(mac, auth_mac, AUTH_MAC_LEN)) {
 		LOG_LIMITED(LOG_HS, "[HS] bad auth from device %s\n", ids);
 		audit_auth_denied(dev->id, src, DENY_BAD_AUTH);
-		send_deny(sock, src, srclen, DENY_BAD_AUTH, NULL, NULL);
+		send_deny(sock, src, srclen, version, DENY_BAD_AUTH, NULL, NULL);
 		return;
 	}
 
@@ -953,7 +1004,7 @@ static void handle_auth(int32_t sock, const uint8_t *packet, int32_t n,
 	 * 하나가 멀쩡한 기기의 연결을 끊는다. */
 	if (enrolling && device_find_ip(dev->tun_ip) != NULL) {
 		printf("[enroll] code %s: its tunnel ip is already assigned to a device\n", ids);
-		send_deny(sock, src, srclen, DENY_UNKNOWN_DEVICE, dev, auth_mac);
+		send_deny(sock, src, srclen, version, DENY_UNKNOWN_DEVICE, dev, auth_mac);
 		return;
 	}
 
@@ -965,13 +1016,42 @@ static void handle_auth(int32_t sock, const uint8_t *packet, int32_t n,
 		printf("[HS] device %s posture rejected (build=%u firewall=%u antivirus=%u disk=%u)\n",
 				ids, posture.os_build, posture.firewall, posture.antivirus, posture.disk);
 		audit_auth_denied(dev->id, src, DENY_POSTURE);
-		send_deny(sock, src, srclen, DENY_POSTURE, dev, auth_mac);
+		send_deny(sock, src, srclen, version, DENY_POSTURE, dev, auth_mac);
+		return;
+	}
+
+	/* 서버가 REKEY 로 청한 뒤에 온 같은 기기의 v10 AUTH 는 키 교체다 (proto.h 의 "세션 키의
+	 * 수명"). 세션은 그대로 두고 같은 자리에 새 번호와 키를 연다. 오간 양, 로그인한 사용자, 감사
+	 * 기록의 세션은 이어진다. 새 세션이 아직 확인되지 않았는데 다시 온 것(RES 를 잃었다)도 같다.
+	 * 그 밖의 다시 인증은 클라이언트가 처음부터 붙는 것이라 아래에서 새 세션으로 연다. */
+	peer = peer_lookup(tun_ip);
+	if (peer != NULL && !enrolling && !peer->enroll && version >= PROTOCOL_VERSION_REKEY &&
+			peer->version >= PROTOCOL_VERSION_REKEY && (peer->rekey_at != 0 || peer->tx_prev) &&
+			memcmp(peer->device_id, dev->id, DEVICE_ID_LEN) == 0) {
+		if (peer_rekey(peer) < 0) {
+			printf("[HS] rekey failed for %s\n", ip_str(tun_ip, ib));
+			return;
+		}
+		peer->version = version;
+		peer->posture = posture;
+		peer_touch(peer, src, srclen);
+		len = open_session(peer, dev, packet, res, sizeof(res));
+		if (len < 0) {
+			printf("[HS] key agreement failed for device %s\n", ids);
+			peer_drop(peer, "error");
+			return;
+		}
+		STAT_INC(handshake_ok);
+		printf("[HS] device %s re-keyed as %s (idx %08x -> %08x)\n",
+				ids, ip_str(tun_ip, ib), peer->prev_idx, peer->session_idx);
+		if (net_send(sock, res, len, &peer->outer, peer->outer_len) < 0) {
+			perror("sendto handshake");
+		}
 		return;
 	}
 
 	/* 새로 인증하면 새 세션이다. 번호도, 키도, counter 도 새로 시작한다. 예전 세션에서
 	 * 엿들은 패킷은 번호가 달라 찾지 못하고, 찾더라도 키가 달라 열리지 않는다. */
-	peer = peer_lookup(tun_ip);
 	if (peer != NULL) {
 		peer_drop(peer, "replaced");
 	}
@@ -990,6 +1070,7 @@ static void handle_auth(int32_t sock, const uint8_t *packet, int32_t n,
 	}
 
 	peer->posture = posture;
+	peer->version = version;
 
 	len = open_session(peer, dev, packet, res, sizeof(res));
 	if (len < 0) {
@@ -1036,7 +1117,7 @@ static void send_keepalive(int32_t sock, peer_t *peer, const device_t *dev)
 		return;
 	}
 
-	n = secure_seal(&peer->secure, MSG_TYPE_KEEPALIVE, peer->session_idx, packet, sizeof(packet), (size_t)n);
+	n = peer_seal(peer, MSG_TYPE_KEEPALIVE, packet, sizeof(packet), (size_t)n);
 	if (n < 0) {
 		return;
 	}
@@ -1056,7 +1137,7 @@ static void send_keepalive(int32_t sock, peer_t *peer, const device_t *dev)
  * 못 미치면 DENY 로 알리고 세션을 내린다 — 기기 스스로 "지금 방화벽이 꺼져 있다"고
  * 말한 것이다. */
 static void handle_keepalive(int32_t sock, peer_t *peer, const uint8_t *body, int32_t n,
-		uint64_t counter, const net_ep_t *src, socklen_t srclen)
+		uint64_t counter, int prev, const net_ep_t *src, socklen_t srclen)
 {
 	char ids[DEVICE_ID_STRLEN];
 	posture_report_t posture;
@@ -1076,6 +1157,14 @@ static void handle_keepalive(int32_t sock, peer_t *peer, const uint8_t *body, in
 		printf("[ka] device %s is no longer registered\n", ids);
 		send_session_deny(sock, peer, src, srclen, DENY_UNKNOWN_DEVICE);
 		peer_drop(peer, "device_removed");
+		return;
+	}
+
+	/* 키를 바꾸는 동안 옛 세션으로 온 keepalive 다. 포스처는 새 세션의 AUTH 에서 방금 다시
+	 * 봤고, 순서는 세션마다 따로 세므로 새 세션의 순서에 섞지 않는다. 살아 있다는 답만 한다. */
+	if (prev) {
+		peer_touch(peer, src, srclen);
+		send_keepalive(sock, peer, dev);
 		return;
 	}
 
@@ -1201,7 +1290,7 @@ static void handle_enroll(int32_t sock, peer_t *peer, const uint8_t *body, int32
 	 * 코드를 아는 서버만 열 수 있으므로 기기는 이 공개키를 따로 확인하지 않아도 된다. */
 	res[PKT_HDR_LEN] = status;
 	memcpy(res + PKT_HDR_LEN + 1, serverkey_pub(), VPN_PUB_LEN);
-	n = secure_seal(&peer->secure, MSG_TYPE_ENROLL, peer->session_idx, res, sizeof(res), ENROLL_REPLY_LEN);
+	n = peer_seal(peer, MSG_TYPE_ENROLL, res, sizeof(res), ENROLL_REPLY_LEN);
 	if (n < 0) {
 		return;
 	}
@@ -1283,7 +1372,7 @@ static void handle_login(int32_t sock, peer_t *peer, const uint8_t *body, int32_
 	}
 	memcpy(res + PKT_HDR_LEN + LOGIN_RES_HEAD_LEN, who.name, name_len);
 
-	n = secure_seal(&peer->secure, MSG_TYPE_LOGIN, peer->session_idx, res, sizeof(res),
+	n = peer_seal(peer, MSG_TYPE_LOGIN, res, sizeof(res),
 			LOGIN_RES_HEAD_LEN + name_len);
 	if (n < 0) {
 		return;
@@ -1354,6 +1443,7 @@ static void udp_data(int32_t sock, int tun_fd, uint8_t *packet, size_t cap, int 
 	peer_t *peer;
 	uint8_t *ip;
 	int verdict;
+	int prev;
 
 	peer = peer_find_idx(h->session_idx);
 	if (peer == NULL) {
@@ -1364,9 +1454,10 @@ static void udp_data(int32_t sock, int tun_fd, uint8_t *packet, size_t cap, int 
 
 	/* 세션 번호는 와이어에 그대로 보인다. 그 번호를 댔다고 그 기기인 것은
 	 * 아니다. 세션 키로 열리는 패킷만 그 기기가 보낸 것이고, 열리지 않는
-	 * 패킷은 세션의 어떤 상태도 바꾸지 못한 채 여기서 버려진다. */
+	 * 패킷은 세션의 어떤 상태도 바꾸지 못한 채 여기서 버려진다. 키를 바꾸는
+	 * 중이면 옛 번호로 온 것은 옛 키로 연다 (peer_open). */
 	PEER_LOCK(peer);
-	n = secure_open(&peer->secure, packet, (size_t)n, NULL);
+	n = peer_open(peer, h->session_idx, packet, (size_t)n, NULL, &prev);
 	PEER_UNLOCK(peer);
 	if (n == SECURE_REPLAY) {
 		LOG_LIMITED(LOG_DROP, "[drop] counter already seen idx=%08x\n", peer->session_idx);
@@ -1499,6 +1590,7 @@ static void udp_control(int32_t sock, uint8_t *packet, int n, const msg_header_t
 	uint64_t counter;
 	peer_t *peer;
 	uint8_t *ip;
+	int prev;
 
 	peer = peer_find_idx(h->session_idx);
 	if (peer == NULL) {
@@ -1507,7 +1599,7 @@ static void udp_control(int32_t sock, uint8_t *packet, int n, const msg_header_t
 		return;
 	}
 
-	n = secure_open(&peer->secure, packet, (size_t)n, &counter);
+	n = peer_open(peer, h->session_idx, packet, (size_t)n, &counter, &prev);
 	if (n == SECURE_REPLAY) {
 		LOG_LIMITED(LOG_DROP, "[drop] counter already seen idx=%08x\n", peer->session_idx);
 		STAT_INC(replayed);
@@ -1535,7 +1627,7 @@ static void udp_control(int32_t sock, uint8_t *packet, int n, const msg_header_t
 
 	switch (h->type) {
 		case MSG_TYPE_KEEPALIVE:
-			handle_keepalive(sock, peer, ip, n, counter, src, srclen);
+			handle_keepalive(sock, peer, ip, n, prev ? 0 : counter, prev, src, srclen);
 			return;
 		case MSG_TYPE_LOGIN:
 			handle_login(sock, peer, ip, n, src, srclen);
@@ -1663,7 +1755,7 @@ static void tun_in(int32_t sock, uint8_t *packet, size_t cap, int n)
 	peer->tx_packets++;
 	peer->tx_bytes += (uint64_t)n;
 
-	n = secure_seal(&peer->secure, MSG_TYPE_DATA, peer->session_idx,
+	n = peer_seal(peer, MSG_TYPE_DATA,
 			packet, cap, (size_t)n);
 	to = peer->outer;
 	to_len = peer->outer_len;

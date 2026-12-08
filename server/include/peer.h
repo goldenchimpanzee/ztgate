@@ -44,7 +44,23 @@ typedef struct peer {
     socklen_t outer_len;
     time_t last_seen;	/* CLOCK_MONOTONIC 초 */
 
-    time_t established_at;	/* CLOCK_MONOTONIC 초 */
+    time_t established_at;	/* CLOCK_MONOTONIC 초. 키를 바꾸면 그때로 다시 */
+
+    /* 이 세션을 연 AUTH 의 프로토콜 버전. 이 세션에 보내는 헤더에 그대로 적는다. */
+    uint8_t version;
+
+    /* 키 교체 (proto.h 의 "세션 키의 수명", v10). 같은 기기가 다시 인증하면 지금의 키와
+     * 번호를 prev 로 옮기고 새 것을 연다. prev_idx 가 0 이면 옛 세션이 없다.
+     *   tx_prev     새 세션으로 아직 아무것도 받지 못했다. 클라이언트가 RES 를 잃었을 수 있어
+     *               보내는 것은 옛 키로 한다.
+     *   prev_until  tx_prev 가 풀린 뒤 옛 키를 지울 때 (CLOCK_MONOTONIC 초).
+     *   rekey_at    REKEY 를 처음 보낸 때, rekey_sent 는 마지막으로 보낸 때. 0 이면 아직. */
+    secure_session_t prev;
+    uint32_t prev_idx;
+    int32_t tx_prev;
+    time_t prev_until;
+    time_t rekey_at;
+    time_t rekey_sent;
 
     /* 터널로 오간 데이터 패킷. rx 는 클라이언트 -> 서버(ACL 을 통과한 것만), tx 는 반대. */
     uint64_t rx_packets;
@@ -98,13 +114,30 @@ void peer_init(void);
 /* 인증을 마친 기기 id 의 세션을 터널 주소 inner 에 연다. */
 peer_t *peer_register(struct in_addr inner, const uint8_t id[DEVICE_ID_LEN],
                         const net_ep_t *outer, socklen_t len);
+/* 세션 번호로 찾는다. 키를 바꾸는 중이면 옛 번호로도 같은 세션이 나온다. */
 peer_t *peer_find_idx(uint32_t idx);
+
+/* 같은 자리에서 키를 바꾼다: 지금의 키와 번호를 옛 것으로 옮기고 새 번호를 정한다. 새 키는
+ * 부르는 쪽이 peer->secure 에 연다. 새 세션이 아직 확인되지 않은 채(tx_prev) 다시 오면, 확인되지
+ * 않은 그 새 세션을 버리고 옛 것을 그대로 둔다 — 클라이언트는 그 RES 를 받지 못한 것이다.
+ * 실패하면 -1 이고 아무것도 바뀌지 않는다. */
+int peer_rekey(peer_t *peer);
+
+/* 받은 세션 패킷을 연다. idx 가 옛 번호면 옛 키로, 아니면 지금 키로. 지금 키로 처음 열리면
+ * 새 세션이 확인된 것이라 그때부터 지금 키로 보내고, REKEY_GRACE_SEC 뒤에 옛 키를 지운다.
+ * secure_open 과 같은 값을 돌려주고, *prev 에 옛 키로 열었는지를 적는다. */
+int peer_open(peer_t *peer, uint32_t idx, uint8_t *pkt, size_t len, uint64_t *counter, int *prev);
+
+/* 이 세션으로 보낼 패킷을 감싼다. 새 세션이 확인되기 전에는 옛 키와 옛 번호로. */
+int peer_seal(peer_t *peer, uint8_t type, uint8_t *pkt, size_t cap, size_t payload_len);
 /* reason 은 감사 로그에 남는 단어다 (audit.h). */
 void peer_drop(peer_t *peer, const char *reason);
 /* due 가 1 을 돌려주는 세션을 모두 내린다 (due 가 NULL 이면 전부). 내리기 전에 세션마다
  * before 를 부른다 (끝난다고 알리기). 내린 수를 돌려준다. */
 int peer_drop_if(int (*due)(const peer_t *peer, void *arg),
 		void (*before)(peer_t *peer, void *arg), void *arg, const char *reason);
+/* 쓰고 있는 자리마다 fn 을 부른다. */
+void peer_each(void (*fn)(peer_t *peer, void *arg), void *arg);
 peer_t *peer_lookup(struct in_addr inner);
 peer_t *peer_find_device(const uint8_t id[DEVICE_ID_LEN]);
 

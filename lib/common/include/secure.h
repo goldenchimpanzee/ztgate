@@ -113,6 +113,9 @@ typedef struct secure_session {
 	uint64_t rx_max;	/* 받아들인 가장 큰 값 */
 	uint64_t rx_seen;	/* 비트 i: rx_max - i 를 받았다 */
 	int rx_any;
+	/* secure_seal 이 헤더에 적는 버전. 0 이면 PROTOCOL_VERSION. 서버가 이전 버전의
+	 * 클라이언트와 연 세션에 그 버전을 적는다 (proto.h 의 PROTOCOL_VERSION_MIN). */
+	uint8_t version;
 } secure_session_t;
 
 /* 키를 싣는다. 이미 열려 있던 것은 닫고 counter 와 창을 처음으로 돌린다. */

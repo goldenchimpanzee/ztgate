@@ -14,12 +14,14 @@ extern "C" {
 #define PROTO_STATIC_ASSERT _Static_assert
 #endif
 
-#define PROTOCOL_VERSION 9 /* 서버와 클라이언트가 같은 값을 쓴다. 2: 기기 인증, 3: 세션 암호화, 4: 서버가 터널 설정을 내려 준다, 5: 사용자 로그인, 6: 이름을 ztgate 로 바꾸며 키 유도 / 거절 / 등록 코드의 라벨을 바꿈, 7: 터널 설정에 내부 DNS, 8: 등록이 기기 공개키를 올리고 서버 공개키를 받는다, 9: 핸드셰이크가 기기 ID 를 감싸 보낸다 */
+#define PROTOCOL_VERSION 10 /* 서버와 클라이언트가 같은 값을 쓴다. 2: 기기 인증, 3: 세션 암호화, 4: 서버가 터널 설정을 내려 준다, 5: 사용자 로그인, 6: 이름을 ztgate 로 바꾸며 키 유도 / 거절 / 등록 코드의 라벨을 바꿈, 7: 터널 설정에 내부 DNS, 8: 등록이 기기 공개키를 올리고 서버 공개키를 받는다, 9: 핸드셰이크가 기기 ID 를 감싸 보낸다, 10: 세션을 끊지 않고 키를 바꾼다 (REKEY) */
 
 /* 서버가 받는 가장 낮은 버전. 서버는 [PROTOCOL_VERSION_MIN, PROTOCOL_VERSION] 밖의 REQ 에 VERSION 으로
- * 그 범위를 알려 준다. 지금은 PROTOCOL_VERSION 과 같다 — 다음에 버전을 올릴 때 이것을 하나 아래에 두고
- * 그 버전의 클라이언트도 받는다 (docs/decisions/0012-version-compat.md). */
+ * 그 범위를 알려 준다 (docs/decisions/0012-version-compat.md). v9 와 v10 은 메시지 모양이 같다. 서버는
+ * 세션마다 그 세션을 연 버전을 기억해 그 버전으로 답하고, v9 세션에는 REKEY 대신 예전처럼
+ * DISCONNECT(REKEY) 를 보낸다. */
 #define PROTOCOL_VERSION_MIN 9
+#define PROTOCOL_VERSION_REKEY 10	/* REKEY 를 알아듣는 가장 낮은 버전 */
 
 #define TUN_MTU		1400
 #define BUF_SIZE	2048
@@ -102,6 +104,7 @@ extern "C" {
  *   LOGIN      C  -> S   암호문 = 사용자의 토큰     아래 "사용자 로그인"
  *              S  -> C   암호문 = status(1) | expires(8) | 사용자 이름
  *   DISCONNECT C <-> S   암호문 = reason(1)        세션을 끝낸다 (disconnect_reason_t)
+ *   REKEY      S  -> C   암호문 = 없음             키를 바꿀 때다 (아래 "세션 키의 수명", v10)
  *
  * DISCONNECT 는 끝내는 쪽이 한 번 보내고 답을 기다리지 않는다. 받은 쪽은 그 세션을 바로
  * 닫는다 — 클라이언트가 끝났는데 서버가 60초 동안 세션을 붙잡아 두거나, 서버가 다시
@@ -129,7 +132,8 @@ typedef enum MSG_TYPE {
 	MSG_TYPE_ENROLL,
 	MSG_TYPE_LOGIN,
 	MSG_TYPE_DISCONNECT,
-	MSG_TYPE_VERSION
+	MSG_TYPE_VERSION,
+	MSG_TYPE_REKEY
 } msg_type_t;
 
 #define VERSION_MSG_LEN		(sizeof(msg_header_t) + 2)
@@ -142,14 +146,26 @@ typedef enum DISCONNECT_REASON {
 
 /* 세션 키의 수명. 키는 핸드셰이크에서만 바뀌므로 오래 열린 세션은 같은 키로 계속 감싼다.
  * 서버가 세션을 연 지 SESSION_LIFETIME_SEC (vpn_server -L 로 바꾼다) 가 지났거나 한쪽
- * 방향의 counter 가 REKEY_AFTER_PACKETS 에 닿으면 DISCONNECT(REKEY) 를 보내고 세션을 내린다.
- * 클라이언트는 그것을 받고 바로 다시 핸드셰이크하므로 새 일회용 키 쌍으로 새 키를 뽑는다.
- * 그 사이(왕복 두 번)의 패킷만 잃는다. IPsec 의 Child SA 수명(보통 1시간)과 같은 자리다.
+ * 방향의 counter 가 REKEY_AFTER_PACKETS 에 닿으면 키를 바꾼다. IPsec 의 Child SA 수명(보통
+ * 1시간)과 같은 자리다.
+ *
+ * v10 (docs/decisions/0015-overlapping-rekey.md): 서버는 세션을 내리지 않고 REKEY 를 보낸다
+ * (KEEPALIVE_INTERVAL_SEC 마다 다시). 클라이언트는 옛 세션을 그대로 쓰면서 REQ 부터 다시
+ * 핸드셰이크한다. 같은 기기의 AUTH 가 통과하면 서버는 같은 자리에 새 세션 번호와 키를 열고
+ * 옛 것을 남긴다. 서버는 새 세션으로 무엇이든 하나 받을 때까지 옛 키로 보내고, 받은 뒤
+ * REKEY_GRACE_SEC 동안 옛 번호로 온 것을 옛 키로 받는다. 클라이언트는 RES 를 받는 순간 새 키로
+ * 보내고, 옛 키로는 REKEY_GRACE_SEC 동안 받기만 한다. REKEY 를 보낸 지, 또는 새 세션을 연 지
+ * REKEY_TIMEOUT_SEC 안에 새 세션이 확인되지 않으면 서버는 예전처럼 DISCONNECT(REKEY) 로 끝낸다.
+ *
+ * v9: 서버는 DISCONNECT(REKEY) 를 보내고 세션을 내린다. 클라이언트는 바로 다시 핸드셰이크하고,
+ * 그 사이(왕복 두 번)의 패킷을 잃는다.
  *
  * counter 는 GCM nonce 이므로 같은 키로 같은 값을 두 번 쓰면 안 된다. 64bit 라 다 쓸 일은
  * 없지만, 같은 키로 감싼 양이 많을수록 안전 여유가 준다. SECURE_COUNTER_LIMIT 은 서버가
  * 세션을 내리지 못했을 때의 마지막 선이다 — secure_seal / secure_open 이 그 뒤로는 거부한다. */
 #define SESSION_LIFETIME_SEC	3600
+#define REKEY_GRACE_SEC		10
+#define REKEY_TIMEOUT_SEC	60
 #define REKEY_AFTER_PACKETS	(1ull << 36)
 #define SECURE_COUNTER_LIMIT	(1ull << 40)
 
