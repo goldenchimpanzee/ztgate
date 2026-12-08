@@ -210,15 +210,7 @@ static int send_request(vpn_session_t *s)
 	return send_all(s, req, sizeof(req));
 }
 
-/* 진행 중인 핸드셰이크 한 번의 상태. 세션 키에는 내가 보낸 AUTH 의 바이트와 그때 쓴
- * 일회용 키가 들어가므로 수락이 올 때까지 들고 있는다. */
-typedef struct handshake {
-	crypt_ecdh_t *ecdh;
-	uint8_t auth[AUTH_PACKET_LEN];
-	int auth_sent;
-} handshake_t;
-
-static void hs_reset(handshake_t *hs)
+static void hs_reset(session_hs_t *hs)
 {
 	crypt_ecdh_free(hs->ecdh);
 	crypt_wipe(hs, sizeof(*hs));
@@ -232,7 +224,7 @@ static void hs_reset(handshake_t *hs)
  * mac 은 헤더부터 그 앞까지 전체를 덮는다. 서버가 방금 준 nonce 가 들어가므로 이
  * 패킷은 이번 핸드셰이크에만 유효하다. 포스처와 pub_c 도 서명 범위 안이라 사이에 낀
  * 쪽이 "방화벽 꺼짐"을 "켜짐"으로, pub_c 를 자기 공개키로 바꾸면 서버가 받지 않는다. */
-static int send_auth(vpn_session_t *s, handshake_t *hs, const uint8_t id[DEVICE_ID_LEN],
+static int send_auth(vpn_session_t *s, session_hs_t *hs, const uint8_t id[DEVICE_ID_LEN],
 		const uint8_t key[AUTH_KEY_LEN], const uint8_t *challenge,
 		const posture_report_t *posture)
 {
@@ -278,7 +270,7 @@ static int send_auth(vpn_session_t *s, handshake_t *hs, const uint8_t id[DEVICE_
  * 서버의 일회용 공개키와 내 것으로 합의하고, 거기에 기기 키를 섞어 세션 키를 뽑는다.
  * tag 가 맞으면 상대도 같은 키에 닿았다는 뜻이고, 그러려면 이 기기의 키를 알아야 한다.
  * 맞지 않으면 서버가 보낸 것이 아니므로 버린다. 0 을 돌려주면 세션이 열린 것이다. */
-static int accept_response(vpn_session_t *s, handshake_t *hs, const uint8_t key[AUTH_KEY_LEN],
+static int accept_response(vpn_session_t *s, session_hs_t *hs, const uint8_t key[AUTH_KEY_LEN],
 		uint8_t *res, int len, uint32_t session_idx)
 {
 	uint8_t secret[VPN_SECRET_LEN];
@@ -321,7 +313,7 @@ out:
  * 서버는 서명이 맞는 AUTH 를 받은 뒤의 거절(포스처)에 기기 키로 만든 mac 을 붙인다.
  * 그 전의 거절(모르는 기기, 인증 실패)은 서버가 우리 키를 확인하지 못한 상태에서
  * 나오므로 mac 이 없고, 서버 주소를 위조할 수 있는 누구나 만들 수 있다. */
-static int deny_verified(const handshake_t *hs, const uint8_t key[AUTH_KEY_LEN], const uint8_t *body)
+static int deny_verified(const session_hs_t *hs, const uint8_t key[AUTH_KEY_LEN], const uint8_t *body)
 {
 	uint8_t want[AUTH_MAC_LEN];
 
@@ -346,7 +338,7 @@ int session_handshake(vpn_session_t *s, const uint8_t id[DEVICE_ID_LEN],
 {
 	uint8_t res[BUF_SIZE];
 	const uint8_t *body;
-	handshake_t hs;
+	session_hs_t hs;
 	msg_header_t h;
 	uint64_t deadline;
 	uint8_t loose_deny;
@@ -555,6 +547,131 @@ out:
 	return ret;
 }
 
+/* ---- 키 교체 (v10) --------------------------------------------------------------
+ *
+ * session_handshake 와 같은 메시지, 같은 확인(send_auth, accept_response, deny_verified)이다.
+ * 다른 점은 둘이다. 기다리는 동안 돌아오지 않고 이벤트 루프가 패킷을 넘겨 주며, 수락이 와도
+ * 열린 세션을 닫지 않고 옛 키로 잠시 더 받는다. */
+
+static void rekey_stop(vpn_session_t *s)
+{
+	hs_reset(&s->rk);
+	s->rk_tries = 0;
+}
+
+int session_rekey_start(vpn_session_t *s)
+{
+	if (s->rk_tries != 0 || s->idx == 0) {
+		return 0;
+	}
+	hs_reset(&s->rk);
+	s->rk_tries = 1;
+	s->rk_deadline_ms = now_ms() + HS_TIMEOUT_MSEC;
+	printf("[HS] the server asked for a new session key, re-keying (request 1/%d)\n", HS_RETRY);
+
+	return send_request(s);
+}
+
+int session_rekey_input(vpn_session_t *s, const uint8_t id[DEVICE_ID_LEN],
+		const uint8_t key[AUTH_KEY_LEN], const uint8_t *server_pub,
+		const posture_report_t *posture, uint8_t *pkt, int n, const msg_header_t *h)
+{
+	const uint8_t *body = pkt + sizeof(msg_header_t);
+	int body_len = n - (int)sizeof(msg_header_t);
+	secure_session_t old;
+	uint32_t old_idx;
+
+	if (s->rk_tries == 0) {
+		return 0;
+	}
+
+	switch (h->type) {
+		case MSG_TYPE_CHALLENGE:
+			if (body_len < CHALLENGE_PAYLOAD_LEN || s->rk.auth_sent) {
+				return 0;
+			}
+			if (server_pub != NULL && !crypt_equal(server_pub, body + AUTH_NONCE_LEN, VPN_PUB_LEN)) {
+				printf("[HS] the server's key is not the one this device enrolled with; ignoring that challenge\n");
+				return 0;
+			}
+			if (send_auth(s, &s->rk, id, key, body, posture) < 0) {
+				rekey_stop(s);
+				return 0;
+			}
+			s->rk_deadline_ms = now_ms() + HS_TIMEOUT_MSEC;
+			return 0;
+
+		case MSG_TYPE_DENY:
+			/* 확인되지 않는 거절은 버린다. 열린 세션이 그대로 있으니 기다릴 것이 없다. */
+			if (n < (int)DENY_HS_LEN || h->session_idx != 0 || !deny_verified(&s->rk, key, body)) {
+				return 0;
+			}
+			s->deny_reason = body[0];
+			printf("[HS] re-key denied: %s\n", session_deny_name(body[0]));
+			rekey_stop(s);
+			return HS_DENIED;
+
+		case MSG_TYPE_RES_HANDSHAKE:
+			if (!s->rk.auth_sent || h->session_idx == 0 || n < (int)RES_HS_MIN_LEN) {
+				return 0;
+			}
+			/* accept_response 는 s->secure 에 새 키를 연다. 열린 세션의 키는 옆에 빼 둔다. */
+			old = s->secure;
+			old_idx = s->idx;
+			memset(&s->secure, 0, sizeof(s->secure));
+			if (accept_response(s, &s->rk, key, pkt, n, h->session_idx) < 0) {
+				s->secure = old;
+				s->idx = old_idx;
+				printf("[HS] response did not verify, ignored\n");
+				return 0;
+			}
+			secure_session_close(&s->prev);
+			s->prev = old;
+			s->prev_idx = old_idx;
+			s->prev_until_ms = now_ms() + REKEY_GRACE_SEC * 1000ull;
+			rekey_stop(s);
+			printf("[HS] re-keyed idx=%08x -> %08x\n", old_idx, s->idx);
+			return 1;
+
+		default:
+			return 0;
+	}
+}
+
+void session_rekey_tick(vpn_session_t *s, uint64_t now)
+{
+	if (s->prev_idx != 0 && now >= s->prev_until_ms) {
+		secure_session_close(&s->prev);
+		s->prev_idx = 0;
+	}
+
+	if (s->rk_tries == 0 || now < s->rk_deadline_ms) {
+		return;
+	}
+	if (s->rk_tries >= HS_RETRY) {
+		printf("[HS] no answer to the re-key, keeping the current session\n");
+		rekey_stop(s);
+		return;
+	}
+	s->rk_tries++;
+	hs_reset(&s->rk);
+	s->rk_deadline_ms = now + HS_TIMEOUT_MSEC;
+	printf("[HS] re-key request %d/%d\n", s->rk_tries, HS_RETRY);
+	send_request(s);
+}
+
+int session_open(vpn_session_t *s, const msg_header_t *h, uint8_t *pkt, size_t len, uint64_t *counter)
+{
+	if (s->idx != 0 && h->session_idx == s->idx) {
+		return secure_open(&s->secure, pkt, len, counter);
+	}
+	if (s->prev_idx != 0 && h->session_idx == s->prev_idx) {
+		return secure_open(&s->prev, pkt, len, counter);
+	}
+
+	return SECURE_BAD;
+}
+
 int session_send(vpn_session_t *s, uint8_t type, uint8_t *pkt, size_t cap, size_t len)
 {
 	int n;
@@ -598,4 +715,7 @@ void session_close(vpn_session_t *s)
 	secure_session_close(&s->secure);
 	s->idx = 0;
 	s->deny_reason = 0;
+	rekey_stop(s);
+	secure_session_close(&s->prev);
+	s->prev_idx = 0;
 }

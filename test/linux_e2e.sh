@@ -177,7 +177,9 @@ before=$(ip -o link show type tun | awk -F': ' '{print $2}')
 python3 "$ROOT_DIR/tools/idp/mint.py" keys "$IDP" > /dev/null || { echo "mint.py keys failed"; exit 1; }
 # 서버 키: 등록 코드로 올라오는 기기는 공개키 기기라 -e 에는 -k 가 있어야 한다 (v8).
 "$SERVER" genkey "$WORK/server.key" > /dev/null || { echo "genkey failed"; exit 1; }
-stdbuf -oL "$SERVER" -v ${ZTGATE_WORKERS:+-w "$ZTGATE_WORKERS"} -e "$ENROLL" -k "$WORK/server.key" -t "$TCP_PORT" -u "$IDP/idp.conf" -d "$WORK/dns.conf" "$PORT" "$DEVICES" "$ACL" > "$SLOG" 2>&1 &
+# -L 15: 세션 키를 15초마다 바꾼다. 아래의 시험이 모두 키 교체(v10, 세션을 끊지 않는다)를 몇 번씩
+# 지나며 돈다. 마지막에 클라이언트가 끊기지 않고 키를 바꿨는지 본다 ("rekey").
+stdbuf -oL "$SERVER" -v -L 15 ${ZTGATE_WORKERS:+-w "$ZTGATE_WORKERS"} -e "$ENROLL" -k "$WORK/server.key" -t "$TCP_PORT" -u "$IDP/idp.conf" -d "$WORK/dns.conf" "$PORT" "$DEVICES" "$ACL" > "$SLOG" 2>&1 &
 SRV_PID=$!
 wait_for 5 sh -c "ip -o link show type tun | grep -q ." || { echo "server did not start"; cat "$SLOG"; exit 1; }
 SRV_IF=$(ip -o link show type tun | awk -F': ' '{print $2}' | grep -vxF "$before" | head -n 1)
@@ -395,6 +397,12 @@ check "connector: with the connector gone, its network is unreachable again" pin
 echo "== 7. tcp"
 check "tcp: -T refuses a port that is not 1..65535" \
 	sh -c "! '$CLIENT' -T 443x posture && ! '$CLIENT' -T 0 posture && ! '$CLIENT' -T 70000 posture && '$CLIENT' -T 9443 posture"
+# 여기까지 한 클라이언트가 떠 있었다. 서버의 -L 15 로 그동안 몇 번 키를 바꿨어야 하고, 그때마다
+# 세션이 끊기지 않았어야 한다 (끊겼다면 "closed the session (new session key)" 로 다시 붙었다고 남는다).
+check "rekey: the client changed its session key while connected" log_has "$CLOG" "[HS] re-keyed idx="
+check "rekey: ...without the server closing the session" sh -c "! grep -qF 'closed the session (new session key)' '$CLOG'"
+check "rekey: the server re-keyed the session in place" log_has "$SLOG" "re-keyed as $CLI_TUN"
+check "rekey: the tunnel still carries traffic" ping_ok "$SRV_TUN"
 # UDP 가 막힌 네트워크: 클라이언트 쪽에서 서버로 가는 UDP 를 버리고, 같은 기기로 TCP(-T) 로 다시 붙는다.
 kill "$CLI_PID"; wait "$CLI_PID" 2>/dev/null; CLI_PID=
 check "connect: the server's /32 is removed when the client stops" \

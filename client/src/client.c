@@ -427,6 +427,35 @@ static int pump_tun(client_t *c, int32_t tun_fd, uint8_t *packet, size_t cap)
 	return 0;
 }
 
+/* 키를 바꾸는 핸드셰이크의 답 (session.h 의 "키 교체"). 새 세션이 열리면 바로 keepalive 를 하나
+ * 보낸다. 서버는 새 세션으로 무엇이든 받기 전까지 옛 키로 보내므로, 이것이 새 키를 받았다는
+ * 확인이다. 새 설정은 keepalive 응답과 같이 다룬다 — 주소가 바뀌었으면 처음부터 다시 연다. */
+static void rekey_input(client_t *c, uint8_t *packet, int n, const msg_header_t *h)
+{
+	int r;
+
+	r = session_rekey_input(&c->session, c->ident.id, c->ident.key,
+			c->ident.has_server_pub ? c->ident.server_pub : NULL, &c->posture, packet, n, h);
+	if (r == HS_DENIED) {
+		c->denied = 1;
+		return;
+	}
+	if (r != 1) {
+		return;
+	}
+
+	if (c->session.cfg.tun_ip != c->net.applied.tun_ip ||
+			c->session.cfg.prefix_len != c->net.applied.prefix_len) {
+		c->readdress = 1;
+	} else if (netcfg_usable(&c->session.cfg) && !net_config_equal(&c->session.cfg, &c->net.applied)) {
+		netcfg_apply(&c->net, &c->session.cfg);
+	}
+	if (session_send_keepalive(&c->session, &c->posture) < 0) {
+		fprintf(stderr, "[keepalive] send failed\n");
+	}
+	c->last_ka_ms = get_current_time_ms();
+}
+
 /* UDP -> TUN */
 static int pump_udp(client_t *c, int32_t tun_fd, uint8_t *packet, size_t cap)
 {
@@ -464,7 +493,15 @@ static int pump_udp(client_t *c, int32_t tun_fd, uint8_t *packet, size_t cap)
 		return 0;
 	}
 
-	if (msg_header.session_idx != c->session.idx) {
+	/* 키를 바꾸는 중의 핸드셰이크 답. 받아 둔 일회용 키로만 열리므로 위조된 것은 거기서 걸린다. */
+	if (msg_header.type == MSG_TYPE_CHALLENGE || msg_header.type == MSG_TYPE_RES_HANDSHAKE ||
+			(msg_header.type == MSG_TYPE_DENY && msg_header.session_idx == 0)) {
+		rekey_input(c, packet, (int)wire, &msg_header);
+		return 0;
+	}
+
+	if (msg_header.session_idx != c->session.idx &&
+			(c->session.prev_idx == 0 || msg_header.session_idx != c->session.prev_idx)) {
 		if (c->verbose) {
 			printf("[drop] wrong session [%08x][%08x]\n", msg_header.session_idx, c->session.idx);
 		}
@@ -473,14 +510,19 @@ static int pump_udp(client_t *c, int32_t tun_fd, uint8_t *packet, size_t cap)
 
 	/* 출발지와 세션 번호는 위조할 수 있다. 정말 서버가 이 세션에 보낸 것인지는 tag 가
 	 * 말해 준다. 그 전에는 내용을 믿지 않고 "서버가 살아 있다"는 표시(last_rx_ms)도 하지
-	 * 않는다 — 순서가 반대면 위조 패킷이 죽은 서버를 살아 있는 것처럼 보이게 한다. */
-	n = secure_open(&c->session.secure, packet, (size_t)wire, &counter);
+	 * 않는다 — 순서가 반대면 위조 패킷이 죽은 서버를 살아 있는 것처럼 보이게 한다.
+	 * 키를 바꾼 직후에는 옛 번호로 온 것을 옛 키로 연다 (session_open). */
+	n = session_open(&c->session, &msg_header, packet, (size_t)wire, &counter);
 	if (n < 0) {
 		printf("[drop] %s\n", n == SECURE_REPLAY ? "counter already seen" : "tag does not match");
 		return 0;
 	}
 
-	c->last_rx_ms = get_current_time_ms();
+	/* REKEY 는 서버가 혼자 보낸다. 우리가 보낸 것이 서버에 닿는지는 말해 주지 않으므로 살아 있다는
+	 * 표시로 치지 않는다 — 치면 서버로 가는 길만 끊긴 동안 다음 서버로 넘어가지 못한다. */
+	if (msg_header.type != MSG_TYPE_REKEY) {
+		c->last_rx_ms = get_current_time_ms();
+	}
 
 	switch (msg_header.type) {
 		case MSG_TYPE_KEEPALIVE:
@@ -509,6 +551,13 @@ static int pump_udp(client_t *c, int32_t tun_fd, uint8_t *packet, size_t cap)
 					n < 1 ? "closed" : ip[0] == DISCONNECT_SERVER_SHUTDOWN ? "shutting down" :
 					ip[0] == DISCONNECT_REKEY ? "new session key" : "closed", hue(HUE_END));
 			c->server_closed = 1;
+			return 0;
+		case MSG_TYPE_REKEY:
+			/* 세션 키의 수명이 다했다 (v10). 세션을 그대로 쓰면서 핸드셰이크를 다시 한다. */
+			if (c->session.rk_tries == 0) {
+				posture_collect(&c->posture);
+			}
+			session_rekey_start(&c->session);
 			return 0;
 		case MSG_TYPE_DATA:
 			break;
@@ -858,6 +907,7 @@ static int run(client_t *c, const char *ifname)
 		}
 
 		login_tick(c, now);
+		session_rekey_tick(&c->session, now);
 
 		for (i = 0; i < nev; i++){
 			fd = events[i].data.fd;

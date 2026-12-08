@@ -32,12 +32,30 @@
 #define SESSION_ENROLL_NO_RESPONSE	(-3)
 #define SESSION_ENROLL_ERROR		(-4)
 
+/* 진행 중인 핸드셰이크 한 번의 상태. 세션 키에는 내가 보낸 AUTH 의 바이트와 그때 쓴
+ * 일회용 키가 들어가므로 수락이 올 때까지 들고 있는다. */
+typedef struct session_hs {
+	crypt_ecdh_t *ecdh;
+	uint8_t auth[AUTH_PACKET_LEN];
+	int auth_sent;
+} session_hs_t;
+
 typedef struct vpn_session {
 	int sock;			/* 서버에 connect() 한 UDP 소켓 */
 	uint32_t idx;			/* 0 이면 열린 세션이 없다 */
 	secure_session_t secure;
 	net_config_t cfg;		/* 수락에 실려 온 터널 설정 */
 	uint8_t deny_reason;		/* HS_DENIED 일 때 서버가 댄 사유 */
+
+	/* 키 교체 (proto.h 의 "세션 키의 수명", v10). 서버가 REKEY 를 보내면 열린 세션을 그대로
+	 * 쓰면서 핸드셰이크를 다시 한다 (rk). 수락이 오면 지금의 키와 번호를 prev 로 옮기고, prev 로는
+	 * prev_until_ms 까지 받기만 한다. */
+	session_hs_t rk;
+	int rk_tries;			/* 0 이면 키 교체 중이 아니다 */
+	uint64_t rk_deadline_ms;
+	secure_session_t prev;
+	uint32_t prev_idx;
+	uint64_t prev_until_ms;
 
 	/* TCP 로 붙었다 (vpn_client -T, server/include/tcp.h). 패킷마다 len(2) 을 붙여 보내고, 받은
 	 * 스트림은 rbuf 에 모아 틀 하나씩 꺼낸다. */
@@ -69,6 +87,26 @@ int session_handshake(vpn_session_t *s, const uint8_t id[DEVICE_ID_LEN],
 int session_enroll(vpn_session_t *s, const char *code, const uint8_t id[DEVICE_ID_LEN],
 		uint8_t key[AUTH_KEY_LEN], uint8_t server_pub[VPN_PUB_LEN_WIRE],
 		const posture_report_t *posture);
+
+/* ---- 키 교체 (v10) ----------------------------------------------------------
+ *
+ * 이벤트 루프 안에서 돈다. 기다리는 동안에도 부르는 쪽은 tun 과 소켓을 그대로 처리한다.
+ *
+ *   session_rekey_start   REKEY 를 받으면. REQ 를 보낸다. 이미 하는 중이면 아무것도 하지 않는다.
+ *   session_rekey_input   받은 패킷 중 CHALLENGE, RES_HANDSHAKE, 세션 번호 없는 DENY 를 넘긴다.
+ *                         1: 새 세션이 열렸다 (s->cfg 에 새 설정, 부르는 쪽이 바로 하나 보내 서버에
+ *                         새 키를 알렸다고 확인해 준다). HS_DENIED: 서버가 거절했다. 0: 그 밖.
+ *   session_rekey_tick    틱마다. 답이 없으면 REQ 를 다시 보내고, HS_RETRY 번이면 그만둔다 (서버가
+ *                         늦으면 예전처럼 DISCONNECT 로 끝낸다). 옛 키의 유예가 지나면 지운다. */
+int session_rekey_start(vpn_session_t *s);
+int session_rekey_input(vpn_session_t *s, const uint8_t id[DEVICE_ID_LEN],
+		const uint8_t key[AUTH_KEY_LEN], const uint8_t *server_pub,
+		const posture_report_t *posture, uint8_t *pkt, int n, const msg_header_t *h);
+void session_rekey_tick(vpn_session_t *s, uint64_t now_ms);
+
+/* 받은 세션 패킷을 연다. 지금 번호면 지금 키로, 키 교체 뒤의 유예 동안 옛 번호면 옛 키로.
+ * 다른 번호면 SECURE_BAD. secure_open 과 같은 값을 돌려준다. */
+int session_open(vpn_session_t *s, const msg_header_t *h, uint8_t *pkt, size_t len, uint64_t *counter);
 
 /* KEEPALIVE: 지금의 포스처를 세션 키로 감싸 보낸다. 성공 0, 실패 -1. */
 int session_send_keepalive(vpn_session_t *s, const posture_report_t *posture);
