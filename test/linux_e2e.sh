@@ -162,6 +162,9 @@ cat > "$ACL" <<EOF
 10.0.0.0/24  $ROUTED_NET    icmp  any  allow
 10.0.0.0/24  $SRV_TUN       udp   5353 allow  group=ops
 any          any            any   any  deny
+# 위의 deny 뒤라 어떤 패킷도 이 줄까지 오지 않는다. 경로는 판정 순서와 상관없이 allow 줄에서 나오므로
+# 서버가 기본 경로를 내려 주는지만 본다.
+10.0.0.0/24  any            any   any  allow  fulltunnel
 EOF
 # 내부 DNS. 네임스페이스 안의 클라이언트는 호스트의 systemd-resolved 에 자기 tun 을 알릴 수
 # 없어(장치 번호가 다른 네임스페이스의 것이다) 실제로 걸리지는 않는다. 여기서는 v7 의 설정을
@@ -205,6 +208,7 @@ check "connect: tun mtu is the server's (1400)" \
 check "connect: route from the ACL allow rule ($ROUTED_NET)" \
 	sh -c "nsenter -t $NS_PID -n --preserve-credentials ip route show $ROUTED_NET | grep -q $CLI_IF"
 check "connect: ping $SRV_TUN through the tunnel" ping_ok "$SRV_TUN"
+check "connect: fulltunnel pushes a default route" log_has "$CLOG" "route 0.0.0.0/0 ignored (default route)"
 check "connect: the client handles the pushed internal dns" log_has "$CLOG" "[cfg] dns"
 
 echo "== 3. acl"

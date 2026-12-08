@@ -37,6 +37,9 @@ struct acl_rule {
 
     /* 이 규칙이 어느 기기의 것인가 (tag=). 출발지 주소와 함께 규칙을 고른다. 비어 있으면 모든 기기. */
     tag_set_t      tags;
+
+    /* fulltunnel: 이 규칙을 받는 기기에 기본 경로(0.0.0.0/0)를 내려 준다. dst 가 any 인 allow 에만. */
+    int            full_tunnel;
 };
 
 void acl_init(void);

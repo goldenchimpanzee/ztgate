@@ -207,6 +207,10 @@ int acl_load(const char *path)
 		/* action 뒤에 남은 단어들이 조건이다. 포스처 조건은 기기 목록과 같은 문법이고,
 		 * user= / group= 은 그 규칙을 쓸 수 있는 사용자다. */
 		for (tok = strtok(line + used, " \t\r\n"); tok != NULL; tok = strtok(NULL, " \t\r\n")) {
+			if (strcmp(tok, "fulltunnel") == 0) {
+				r->full_tunnel = 1;
+				continue;
+			}
 			ur = tag_parse(tok, &r->tags);
 			if (ur == 0) {
 				continue;
@@ -238,6 +242,12 @@ int acl_load(const char *path)
 		 * 있을 때만 막는다"가 되는데, 그렇게 읽히길 바라고 쓴 사람은 없을 것이다. */
 		if (r->action == ACL_DENY && (!posture_req_empty(&r->require) || !user_req_empty(&r->users))) {
 			fprintf(stderr, "acl: line %d: requirements are only for allow rules\n", lineno);
+			fclose(fp);
+			return -1;
+		}
+
+		if (r->full_tunnel && (r->action != ACL_ALLOW || r->dst_mask.s_addr != 0)) {
+			fprintf(stderr, "acl: line %d: fulltunnel is only for allow rules with dst any\n", lineno);
 			fclose(fp);
 			return -1;
 		}
@@ -418,12 +428,14 @@ int acl_routes(struct in_addr src, const tag_set_t *tags, struct in_addr subnet,
 		if (r->action != ACL_ALLOW ||
 				(src.s_addr & r->src_mask.s_addr) != r->src_addr.s_addr ||
 				!tag_match(&r->tags, tags) ||
-				r->dst_mask.s_addr == 0) {
+				(r->dst_mask.s_addr == 0 && !r->full_tunnel)) {
 			continue;
 		}
 
+		/* dst any 는 "어디로 가든" 허용한다는 뜻이지 경로를 바꾸라는 뜻이 아니다. 기본 경로는
+		 * fulltunnel 을 적은 규칙에서만 나온다. */
 		bits = mask_bits(r->dst_mask);
-		if (bits >= subnet_bits && (r->dst_addr.s_addr & subnet_mask.s_addr) == subnet.s_addr) {
+		if (bits > 0 && bits >= subnet_bits && (r->dst_addr.s_addr & subnet_mask.s_addr) == subnet.s_addr) {
 			continue;
 		}
 
