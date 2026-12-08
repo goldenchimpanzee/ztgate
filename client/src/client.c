@@ -898,6 +898,7 @@ static int run(client_t *c, const char *ifname)
 
 out:
 	connector_down();
+	netcfg_close(&c->net);
 	session_close(&c->session);
 	if (epfd >= 0) {
 		close(epfd);

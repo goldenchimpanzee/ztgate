@@ -8,7 +8,8 @@
  * 경로는 서버의 정책에서 나온다 — 관리자가 한 곳을 고치면 붙어 있는 기기가 따라온다.
  *
  * Windows 클라이언트의 netcfg_apply (windows/core/tunnel.c)와 같은 규칙을 따른다:
- * 지금 넣어 둔 것과 다른 부분만 고치고, /0 과 서버 주소를 덮는 경로는 넣지 않는다. */
+ * 지금 넣어 둔 것과 다른 부분만 고치고, 서버 주소를 덮는 경로는 넣지 않으며, /0 은 전체
+ * 터널(서버 주소를 고정한 뒤 /1 두 개)로 바꿔 건다. */
 
 #include <net/if.h>
 #include <netinet/in.h>
@@ -29,6 +30,14 @@ typedef struct netcfg {
 	int n_servers;
 	net_config_t applied;
 	int has_applied;
+	/* 전체 터널. 서버가 /0 을 주면 서버 주소마다 지금의 길을 /32 로 고정하고
+	 * 0.0.0.0/1, 128.0.0.0/1 을 tun 에 건다. pins 는 이 클라이언트가 넣은 /32 다. */
+	int full;
+	struct netcfg_pin {
+		uint32_t dst, gw;
+		char dev[IFNAMSIZ];
+	} pins[NETCFG_SERVERS_MAX];
+	int n_pins;
 } netcfg_t;
 
 /* 서버가 준 설정을 그대로 쓸 수 있는가. 서버는 인증된 상대지만, 받은 값을 커널에 넣기
@@ -38,5 +47,9 @@ int netcfg_usable(const net_config_t *c);
 /* want 에 맞춘다. 주소나 MTU 를 넣지 못하면 -1. 경로 하나가 들어가지 않는 것은 터널
  * 전체를 내릴 이유가 아니어서 로그만 남긴다. */
 int netcfg_apply(netcfg_t *n, const net_config_t *want);
+
+/* 끝날 때 부른다. tun 에 건 경로는 장치와 함께 없어지지만 서버 주소의 /32 는 바깥 장치에
+ * 걸려 있어 직접 지운다. tun 을 닫기 전에 부른다. */
+void netcfg_close(netcfg_t *n);
 
 #endif

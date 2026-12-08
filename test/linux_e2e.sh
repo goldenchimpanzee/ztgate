@@ -208,7 +208,12 @@ check "connect: tun mtu is the server's (1400)" \
 check "connect: route from the ACL allow rule ($ROUTED_NET)" \
 	sh -c "nsenter -t $NS_PID -n --preserve-credentials ip route show $ROUTED_NET | grep -q $CLI_IF"
 check "connect: ping $SRV_TUN through the tunnel" ping_ok "$SRV_TUN"
-check "connect: fulltunnel pushes a default route" log_has "$CLOG" "route 0.0.0.0/0 ignored (default route)"
+check "connect: fulltunnel turns on the full tunnel" log_has "$CLOG" "[cfg] full tunnel on (1 server routes pinned)"
+check "connect: 0.0.0.0/1 and 128.0.0.0/1 go into the tunnel" \
+	sh -c "nsenter -t $NS_PID -n --preserve-credentials ip route show 0.0.0.0/1 | grep -q $CLI_IF && \
+		nsenter -t $NS_PID -n --preserve-credentials ip route show 128.0.0.0/1 | grep -q $CLI_IF"
+check "connect: the server address stays outside the tunnel (/32 on v-cli)" \
+	sh -c "nsenter -t $NS_PID -n --preserve-credentials ip route get $SRV_VETH | grep -q 'dev v-cli'"
 check "connect: the client handles the pushed internal dns" log_has "$CLOG" "[cfg] dns"
 
 echo "== 3. acl"
@@ -360,6 +365,8 @@ nsenter -t "$NS2_PID" -n --preserve-credentials "$CLIENT" -k "$WORK/connector" -
 CON_PID=$!
 check "connector: session established" wait_for 10 log_has "$WORK/connector.log" "] connected"
 check "connector: forwarding and NAT are set up" log_has "$WORK/connector.log" "[connector] forwarding 10.0.0.0/24"
+# 커넥터도 10.0.0.0/24 라 fulltunnel 줄에 걸리지만, 서버는 커넥터에 경로를 내려 주지 않는다 (server.c).
+check "connector: it does not take the full tunnel" sh -c "! grep -q 'full tunnel' '$WORK/connector.log'"
 check "connector: no route to its own network is pushed into the tunnel" \
 	sh -c "! nsenter -t $NS2_PID -n --preserve-credentials ip route show 198.51.100.0/24 | grep -q ztgate1"
 check "connector: the client reaches $RESOURCE through the connector" ping_ok "$RESOURCE"
@@ -390,6 +397,8 @@ check "tcp: -T refuses a port that is not 1..65535" \
 	sh -c "! '$CLIENT' -T 443x posture && ! '$CLIENT' -T 0 posture && ! '$CLIENT' -T 70000 posture && '$CLIENT' -T 9443 posture"
 # UDP 가 막힌 네트워크: 클라이언트 쪽에서 서버로 가는 UDP 를 버리고, 같은 기기로 TCP(-T) 로 다시 붙는다.
 kill "$CLI_PID"; wait "$CLI_PID" 2>/dev/null; CLI_PID=
+check "connect: the server's /32 is removed when the client stops" \
+	sh -c "! nsenter -t $NS_PID -n --preserve-credentials ip route show $SRV_VETH/32 | grep -q ."
 in_cli nft -f - <<EOF
 table inet e2e_noudp {
 	chain output {

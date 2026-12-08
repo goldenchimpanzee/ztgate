@@ -45,19 +45,12 @@ int netcfg_usable(const net_config_t *c)
 		c->mtu >= NETCFG_MTU_MIN && c->mtu <= BUF_SIZE - PKT_OVERHEAD;
 }
 
-/* 이 대역을 터널로 돌려도 되는가.
- *
- *   /0                모든 트래픽을 터널로 보내라는 뜻이다. 서버가 그런 값을 줄 일은
- *                     없지만(acl.c 의 acl_routes), 준다고 따르지는 않는다.
- *   서버 주소를 덮는 대역  서버로 가는 UDP 가 터널로 들어간다. 터널 패킷을 싣고 가야
- *                     할 길이 터널 자신이 되어, 넣는 순간 연결이 끊긴다. */
+/* 이 대역을 터널로 돌려도 되는가. 서버 주소를 덮는 대역이면 안 된다: 서버로 가는 UDP 가
+ * 터널로 들어가, 터널 패킷을 싣고 가야 할 길이 터널 자신이 되어 넣는 순간 연결이 끊긴다.
+ * /0 은 여기에 오지 않는다 (full_on). */
 static int route_usable(const netcfg_t *n, const net_route_t *r)
 {
 	int i;
-
-	if (r->prefix_len == 0) {
-		return 0;
-	}
 
 	for (i = 0; i < n->n_servers; i++) {
 		if ((n->servers[i].s_addr & prefix_mask(r->prefix_len)) == r->addr) {
@@ -81,34 +74,190 @@ static int route_in(const net_config_t *c, const net_route_t *r)
 }
 
 /* 게이트웨이 없이 장치만 정한 경로다. 터널은 점대점이라 다음 홉이 따로 없고, tun 에
- * 넣으면 서버가 받는다. */
-static void route_ctl(int sock, netcfg_t *n, const net_route_t *r, unsigned long req)
+ * 넣으면 서버가 받는다. 실패하면 -1. */
+static int tun_route(int sock, const netcfg_t *n, uint32_t addr, uint8_t prefix_len, unsigned long req)
 {
 	char ib[INET_ADDRSTRLEN];
 	struct rtentry rt;
 	int add = req == SIOCADDRT;
 
+	memset(&rt, 0, sizeof(rt));
+	sin_set(&rt.rt_dst, addr);
+	sin_set(&rt.rt_genmask, prefix_mask(prefix_len));
+	rt.rt_flags = RTF_UP;
+	rt.rt_dev = (char *)n->ifname;
+
+	if (ioctl(sock, req, &rt) < 0 && !(add && errno == EEXIST)) {
+		fprintf(stderr, "[cfg] route %c %s/%u failed: %s\n", add ? '+' : '-',
+				ip4(addr, ib), prefix_len, strerror(errno));
+		return -1;
+	}
+
+	printf("[cfg] route %c %s/%u\n", add ? '+' : '-', ip4(addr, ib), prefix_len);
+	return 0;
+}
+
+/* ---- 전체 터널 -----------------------------------------------------------------
+ *
+ * 서버가 /0 을 주면 모든 IPv4 트래픽을 터널로 보낸다 (ACL 의 fulltunnel). 원래 기본 경로는
+ * 그대로 두고 그보다 긴 0.0.0.0/1 과 128.0.0.0/1 을 tun 에 건다. 가장 긴 접두사가 이기므로
+ * 기본 경로를 지우거나 되살릴 일이 없다. 그 전에 서버 주소마다 지금 쓰는 길(게이트웨이와
+ * 장치)을 /32 로 고정한다. 고정하지 않으면 서버로 가는 UDP 도 /1 을 따라 터널로 들어간다.
+ * 서버 하나라도 고정하지 못하면 전체 터널을 켜지 않는다. Windows 의 full_on (tunnel.c)과 같다.
+ *
+ * 지금 쓰는 길은 /proc/net/route(main 표)에서 가장 긴 접두사, 그다음 가장 작은 metric 으로
+ * 고른다. 정책 라우팅(ip rule)으로 다른 표를 쓰는 장비는 그 표를 보지 못한다. 고정한 뒤에
+ * 바깥 네트워크가 바뀌면(와이파이 전환 등) /32 는 옛 게이트웨이를 가리킨 채 남는다. */
+
+static int best_route(const netcfg_t *n, uint32_t dst, uint32_t *gw, char dev[IFNAMSIZ])
+{
+	char line[256], ifn[IFNAMSIZ + 1];
+	unsigned int rdst, rgw, flags, metric, mask;
+	int best_bits = -1, found = 0;
+	unsigned int best_metric = 0;
+	FILE *f;
+
+	f = fopen("/proc/net/route", "re");
+	if (f == NULL) {
+		return -1;
+	}
+	if (fgets(line, sizeof(line), f) == NULL) {	/* 머리줄 */
+		fclose(f);
+		return -1;
+	}
+	/* 값은 커널이 네트워크 순서 그대로의 u32 를 %08X 로 찍은 것이라 s_addr 와 바로 비교된다. */
+	while (fgets(line, sizeof(line), f) != NULL) {
+		int bits;
+
+		if (sscanf(line, "%15s %X %X %X %*d %*d %u %X", ifn, &rdst, &rgw, &flags, &metric, &mask) != 6) {
+			continue;
+		}
+		if (!(flags & RTF_UP) || strcmp(ifn, n->ifname) == 0 || (dst & mask) != rdst) {
+			continue;
+		}
+		bits = __builtin_popcount(mask);
+		if (bits > best_bits || (bits == best_bits && metric < best_metric)) {
+			best_bits = bits;
+			best_metric = metric;
+			*gw = (flags & RTF_GATEWAY) ? rgw : 0;
+			memcpy(dev, ifn, IFNAMSIZ);
+			found = 1;
+		}
+	}
+	fclose(f);
+
+	return found ? 0 : -1;
+}
+
+static int pin_ctl(int sock, const struct netcfg_pin *p, unsigned long req)
+{
+	struct rtentry rt;
+
+	memset(&rt, 0, sizeof(rt));
+	sin_set(&rt.rt_dst, p->dst);
+	sin_set(&rt.rt_genmask, 0xFFFFFFFFu);
+	rt.rt_flags = RTF_UP | RTF_HOST;
+	if (p->gw != 0) {
+		sin_set(&rt.rt_gateway, p->gw);
+		rt.rt_flags |= RTF_GATEWAY;
+	}
+	rt.rt_dev = (char *)p->dev;
+
+	return ioctl(sock, req, &rt);
+}
+
+static void full_off(int sock, netcfg_t *n)
+{
+	char ib[INET_ADDRSTRLEN];
+	int i;
+
+	if (n->full) {
+		tun_route(sock, n, htonl(0x00000000u), 1, SIOCDELRT);
+		tun_route(sock, n, htonl(0x80000000u), 1, SIOCDELRT);
+		n->full = 0;
+		printf("[cfg] full tunnel off\n");
+	}
+	for (i = 0; i < n->n_pins; i++) {
+		if (pin_ctl(sock, &n->pins[i], SIOCDELRT) < 0 && errno != ESRCH) {
+			fprintf(stderr, "[cfg] server route %s/32 not removed: %s\n",
+					ip4(n->pins[i].dst, ib), strerror(errno));
+		}
+	}
+	n->n_pins = 0;
+}
+
+static void full_on(int sock, netcfg_t *n)
+{
+	char ib[INET_ADDRSTRLEN], gb[INET_ADDRSTRLEN];
+	struct netcfg_pin p;
+	int i;
+
+	if (n->full) {
+		return;
+	}
+	if (n->n_servers == 0) {
+		printf("[cfg] full tunnel not used: no IPv4 server address to keep outside the tunnel\n");
+		return;
+	}
+
+	for (i = 0; i < n->n_servers; i++) {
+		memset(&p, 0, sizeof(p));
+		p.dst = n->servers[i].s_addr;
+		if (best_route(n, p.dst, &p.gw, p.dev) < 0) {
+			printf("[cfg] full tunnel not used: no route to server %s\n", ip4(p.dst, ib));
+			goto fail;
+		}
+		if (pin_ctl(sock, &p, SIOCADDRT) < 0) {
+			/* 이미 있는 /32 는 다른 누군가가 넣은 것이라 쓰기만 하고 끝날 때 지우지 않는다. */
+			if (errno == EEXIST) {
+				continue;
+			}
+			printf("[cfg] full tunnel not used: server route %s/32 failed: %s\n",
+					ip4(p.dst, ib), strerror(errno));
+			goto fail;
+		}
+		n->pins[n->n_pins++] = p;
+		printf("[cfg] server route %s/32 via %s dev %s\n", ip4(p.dst, ib),
+				p.gw != 0 ? ip4(p.gw, gb) : "on-link", p.dev);
+	}
+
+	if (tun_route(sock, n, htonl(0x00000000u), 1, SIOCADDRT) < 0) {
+		goto fail;
+	}
+	if (tun_route(sock, n, htonl(0x80000000u), 1, SIOCADDRT) < 0) {
+		tun_route(sock, n, htonl(0x00000000u), 1, SIOCDELRT);
+		goto fail;
+	}
+	n->full = 1;
+	printf("[cfg] full tunnel on (%d server routes pinned)\n", n->n_servers);
+	return;
+
+fail:
+	full_off(sock, n);
+}
+
+static void route_ctl(int sock, netcfg_t *n, const net_route_t *r, unsigned long req)
+{
+	char ib[INET_ADDRSTRLEN];
+	int add = req == SIOCADDRT;
+
+	if (r->prefix_len == 0) {
+		if (add) {
+			full_on(sock, n);
+		} else {
+			full_off(sock, n);
+		}
+		return;
+	}
 	if (!route_usable(n, r)) {
 		if (add) {
-			printf("[cfg] route %s/%u ignored (%s)\n", ip4(r->addr, ib), r->prefix_len,
-					r->prefix_len == 0 ? "default route" : "it covers the server address");
+			printf("[cfg] route %s/%u ignored (it covers the server address)\n",
+					ip4(r->addr, ib), r->prefix_len);
 		}
 		return;
 	}
 
-	memset(&rt, 0, sizeof(rt));
-	sin_set(&rt.rt_dst, r->addr);
-	sin_set(&rt.rt_genmask, prefix_mask(r->prefix_len));
-	rt.rt_flags = RTF_UP;
-	rt.rt_dev = n->ifname;
-
-	if (ioctl(sock, req, &rt) < 0 && !(add && errno == EEXIST)) {
-		fprintf(stderr, "[cfg] route %c %s/%u failed: %s\n", add ? '+' : '-',
-				ip4(r->addr, ib), r->prefix_len, strerror(errno));
-		return;
-	}
-
-	printf("[cfg] route %c %s/%u\n", add ? '+' : '-', ip4(r->addr, ib), r->prefix_len);
+	tun_route(sock, n, r->addr, r->prefix_len, req);
 }
 
 /* ---- 내부 DNS ------------------------------------------------------------------
@@ -297,4 +446,20 @@ out:
 	close(sock);
 
 	return ret;
+}
+
+void netcfg_close(netcfg_t *n)
+{
+	int sock;
+
+	if (!n->full && n->n_pins == 0) {
+		return;
+	}
+	sock = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+	if (sock < 0) {
+		perror("socket");
+		return;
+	}
+	full_off(sock, n);
+	close(sock);
 }
