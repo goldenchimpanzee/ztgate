@@ -232,10 +232,26 @@ static void mark_tried(const char *version)
 	RegCloseKey(key);
 }
 
-/* %ProgramData%\ztgate\update — SYSTEM 과 관리자만. 사용자가 받은 MSI 를 바꿔치기하지 못하게. */
+/* 받은 MSI 를 둘 폴더. 사용자가 바꿔치기하지 못해야 한다.
+ *
+ * SYSTEM 이 부른 GetTempPath2W 는 C:\Windows\SystemTemp 를 돌려준다 (Windows 11, 빌드 20348 이상). 처음부터
+ * SYSTEM 과 관리자만 열 수 있는 폴더라, 사용자가 미리 만들어 두거나 열어 둔 핸들이 있을 수 없다.
+ * %ProgramData%\ztgate\update 는 소유자와 DACL 을 다시 걸어도, 걸기 전에 사용자가 열어 둔 폴더 핸들의 권한이
+ * 남는다. 그 함수가 없는 옛 Windows 에서만 그 폴더를 쓴다. */
 static int update_dir(wchar_t *dir, size_t cap)
 {
+	typedef DWORD (WINAPI *temp_path2_fn)(DWORD, LPWSTR);
+	temp_path2_fn temp_path2;
 	wchar_t base[MAX_PATH];
+	DWORD n;
+
+	temp_path2 = (temp_path2_fn)(void *)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "GetTempPath2W");
+	if (temp_path2 != NULL && (n = temp_path2((DWORD)cap, dir)) > 1 && n < cap) {
+		if (dir[n - 1] == L'\\') {
+			dir[n - 1] = L'\0';
+		}
+		return 0;
+	}
 
 	if (!GetEnvironmentVariableW(L"ProgramData", base, MAX_PATH)) {
 		return -1;

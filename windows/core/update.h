@@ -10,7 +10,7 @@
  *
  * sig 는 "ztgate update v1\n" + version + "\n" + sha256 (적힌 그대로)에 대한 것이고, 정책 UpdatePublicKey 의
  * 공개키 가운데 하나로 맞아야 한다. 공개키가 없으면 업데이트하지 않는다. 서명이 맞고 지금 실행 파일보다
- * 높은 버전이면 MSI 를 받아 SHA-256 을 맞춰 보고, 관리자만 쓸 수 있는 폴더(%ProgramData%\ztgate\update)에
+ * 높은 버전이면 MSI 를 받아 SHA-256 을 맞춰 보고, 관리자만 쓸 수 있는 폴더(C:\Windows\SystemTemp, 옛 Windows 는 %ProgramData%\ztgate\update)에
  * 둔 뒤 msiexec 로 조용히 설치한다. MSI 의 업그레이드가 이 서비스를 멈추고 새 것으로 다시 띄운다.
  *
  * 무엇을 믿는가: 설치할 MSI 를 정하는 것은 서명 키를 가진 쪽이다. 업데이트 서버(와 그 TLS 인증서)를
