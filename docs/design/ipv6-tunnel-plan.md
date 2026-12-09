@@ -41,7 +41,7 @@ IPv4 에 묶인 곳 (2026-12-09 기준, 파일 수):
 | 4. 커넥터 (완료: 1346caf, b4afa88, b116204) | IPv6 전달과 nftables 의 `inet` 표(NAT66, 답만 들이기), 커넥터 대역의 IPv6 `connector=` | linux_e2e: 커넥터를 지나 내부망의 IPv6 자원, 내부망에서 시작한 IPv6 연결 차단 | 중간 |
 | 5. Linux 클라이언트 (완료: b851dce. IPv6 로 적은 서버가 있으면 `::/0` 은 쓰지 않음) | tun 에 IPv6 주소와 경로, 전체 터널의 `::/1`, `8000::/1` | linux_e2e: 두 클라이언트 사이 IPv6 ping, ACL 차단 | 중간 |
 | 6. Windows 클라이언트 (코어 완료: ffccc14, IPv6 DNS: e1b2df1, 1d68546. GUI 의 주소 표시와 실기 확인은 남음) | Wintun 어댑터에 IPv6 주소(`CreateUnicastIpAddressEntry`), 경로, IPv6 DNS(NRPT), WFP 규칙의 IPv6 판, GUI 의 주소 표시 | 빌드와 selftest 는 CI. 실기 연결은 IPv6 망과 UAC 가 필요해 사용자 확인 | 큼 |
-| 7. 문서 | README 의 구조·ACL·알려진 제약, 안내서, ADR | 안내서 PDF 확인 | 작음 |
+| 7. 문서 (완료: README 의 ACL·DNS·커넥터·알려진 제약, 관리자 안내서의 "터널 안 IPv6", ADR 0018) | README 의 구조·ACL·알려진 제약, 안내서, ADR | 안내서 PDF 확인 | 작음 |
 
 0단계는 나머지와 따로 낼 수 있고 지금 있는 새는 길을 막으므로 먼저 한다. 1 → 2 → 3 은 차례대로고, 4, 5, 6 은 3 뒤에 어느 순서로 해도 된다.
 
