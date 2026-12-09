@@ -31,6 +31,7 @@
 #include "serverkey.h"
 #include "flow.h"
 #include "tcp.h"
+#include "tun6.h"
 
 #define MAX_EVENTS 8
 
@@ -173,7 +174,7 @@ static struct in_addr tun_subnet_of(struct in_addr ip)
  * 실리고, 무엇이 바뀌었는지 따로 추적할 것이 없다.
  *
  * 자리가 모자라 빠진 규칙의 수를 돌려준다. 그 대역은 이 기기에서 닿지 않는다. */
-static int net_config_for(const device_t *dev, net_config_t *cfg)
+static int net_config_for(const device_t *dev, net_config_t *cfg, int version)
 {
 	int dropped = 0;
 
@@ -181,6 +182,12 @@ static int net_config_for(const device_t *dev, net_config_t *cfg)
 	cfg->tun_ip = dev->tun_ip.s_addr;
 	cfg->prefix_len = (uint8_t)tun_prefix;
 	cfg->mtu = (uint16_t)tun_mtu;
+
+	/* IPv6 터널 주소는 IPv4 터널 주소에서 만든다 (tun6.h). v11 아래의 세션은 받을 자리가 없다. */
+	if (tun6_enabled() && version >= PROTOCOL_VERSION_IPV6) {
+		tun6_addr_of(dev->tun_ip, cfg->tun_ip6);
+		cfg->prefix6_len = 64;
+	}
 
 	/* 커넥터에는 경로를 내려 주지 않는다. 그 대역은 커넥터 쪽에서 바로 붙어 있는
 	 * 네트워크이고, 같은 대역을 터널로 보내라고 하면 자기 네트워크로 가는 길을 잃는다. */
@@ -859,7 +866,7 @@ static int open_session(peer_t *peer, const device_t *dev, const uint8_t *auth, 
 	 * 순간이 생기고, 그 한 통이 사라졌을 때를 처리해야 한다. 세션 키로 감싸므로 이 기기
 	 * 말고는 읽을 수 없고, 도중에 경로를 끼워 넣을 수도 없다. */
 	/* keepalive 마다 같은 말을 찍지 않게 세션을 열 때만 알린다. */
-	dropped = net_config_for(dev, &cfg);
+	dropped = net_config_for(dev, &cfg, peer->version);
 	if (dropped > 0) {
 		printf("[HS] %s: %d allow rules not pushed as routes (at most %d per device)\n",
 				ip_str(dev->tun_ip, ib), dropped, NET_MAX_ROUTES);
@@ -1134,7 +1141,7 @@ static void send_keepalive(int32_t sock, peer_t *peer, const device_t *dev)
 	net_config_t cfg;
 	int n;
 
-	net_config_for(dev, &cfg);
+	net_config_for(dev, &cfg, peer->version);
 	n = net_config_encode(packet + PKT_HDR_LEN, sizeof(packet) - PKT_OVERHEAD, &cfg, peer->version);
 	if (n < 0) {
 		return;
@@ -1457,6 +1464,65 @@ static int verify_token(const char *idp_file)
 
 /* 데이터 패킷 (MSG_TYPE_DATA). 표의 읽기 잠금 아래에서 돈다 — 세션과 기기와 규칙은 그동안 바뀌지
  * 않는다. 세션의 바뀌는 칸은 peer->lock 으로 고친다 (위의 "워커"). */
+/* 터널 안 IPv6 (ADR 0018, IPv6 계획 3단계의 첫 조각). -6 을 받은 서버만 나른다.
+ *
+ * 출발지는 이 세션의 IPv6 터널 주소여야 한다. ACL 에는 아직 IPv6 규칙이 없으므로 규칙 파일이
+ * 있으면 모두 막는다 — 관리자가 IPv4 규칙만 적었는데 IPv6 로는 열려 있으면 안 된다. 규칙 파일이
+ * 없으면 IPv4 처럼 터널 대역 안(서버와 다른 기기)까지만 통과시킨다. 커넥터의 IPv6 는 4단계다. */
+static void udp_data6(int tun_fd, peer_t *peer, const uint8_t *ip, int n,
+		const net_ep_t *src, socklen_t srclen)
+{
+	char sb[IPPKT_ADDR_STRLEN], db[IPPKT_ADDR_STRLEN];
+	const device_t *dev;
+	struct in_addr dst4;
+	uint8_t mine[16];
+	ip_pkt_t pk;
+
+	if (!tun6_enabled() || ip_parse(ip, (size_t)n, &pk) < 0) {
+		LOG_LIMITED(LOG_DROP, "[drop] IPv6 in the tunnel idx=%08x: %s\n", peer->session_idx,
+				tun6_enabled() ? "malformed" : "the server has no IPv6 prefix (-6)");
+		return;
+	}
+
+	dev = device_find(peer->device_id);
+	if (dev == NULL || dev->n_connector != 0) {
+		LOG_LIMITED(LOG_DROP, "[drop] IPv6 from a connector idx=%08x (not carried yet)\n", peer->session_idx);
+		return;
+	}
+
+	tun6_addr_of(peer->inner, mine);
+	if (memcmp(pk.src.a, mine, sizeof(mine)) != 0) {
+		LOG_LIMITED(LOG_DROP, "[drop] spoofed src %s for idx %08x\n", ip_addr_str(&pk.src, sb), peer->session_idx);
+		STAT_INC(spoofed_src);
+		return;
+	}
+
+	if (acl_enabled || !tun6_v4_of(pk.dst.a, &dst4) ||
+			tun_subnet_of(dst4).s_addr != tun_subnet_of(peer->inner).s_addr) {
+		STAT_INC(acl_denied);
+		LOG_LIMITED(LOG_DENY, "[deny] %s -> %s proto=%d (%d bytes) %s\n",
+				ip_addr_str(&pk.src, sb), ip_addr_str(&pk.dst, db), pk.proto, n,
+				acl_enabled ? "no IPv6 rules yet" : "outside the tunnel subnet (no acl file)");
+		PEER_LOCK(peer);
+		peer->acl_denied++;
+		audit_access(peer, ip, n, 0, acl_enabled ? "acl" : "no_acl_file");
+		PEER_UNLOCK(peer);
+		return;
+	}
+
+	PEER_LOCK(peer);
+	audit_access(peer, ip, n, 1, NULL);
+	peer_touch(peer, src, srclen);
+	peer->rx_packets++;
+	peer->rx_bytes += (uint64_t)n;
+	PEER_UNLOCK(peer);
+
+	LOG_VERBOSE("[udp->tun] %d bytes %s -> %s\n", n, ip_addr_str(&pk.src, sb), ip_addr_str(&pk.dst, db));
+	if (write(tun_fd, ip, n) < 0) {
+		perror("write tun");
+	}
+}
+
 static void udp_data(int32_t sock, int tun_fd, uint8_t *packet, size_t cap, int n,
 		const msg_header_t *h, const net_ep_t *src, socklen_t srclen)
 {
@@ -1504,6 +1570,10 @@ static void udp_data(int32_t sock, int tun_fd, uint8_t *packet, size_t cap, int 
 	}
 
 	ip = packet + PKT_HDR_LEN;
+	if (n >= IPPKT_V6_HDR && IP_VERSION(ip) == 6) {
+		udp_data6(tun_fd, peer, ip, n, src, srclen);
+		return;
+	}
 	if (n < IP_MIN_HDR || IP_VERSION(ip) != 4){
 		return;
 	}
@@ -1749,13 +1819,25 @@ static void tun_in(int32_t sock, uint8_t *packet, size_t cap, int n)
 	uint8_t *ip;
 
 	ip = packet + PKT_HDR_LEN;
-	if (n < IP_MIN_HDR || IP_VERSION(ip) != 4) {
-		LOG_LIMITED(LOG_DROP, "[skip] non-IPv4 (ver=%d, %d bytes)\n",
+	if (n >= IPPKT_V6_HDR && IP_VERSION(ip) == 6) {
+		/* 터널 대역 안에서 온 것만 넘긴다 (서버 자신의 주소, 다른 기기). 대역 밖에서 오는 IPv6 는
+		 * 아직 나르지 않는다 — 그 길의 ACL 과 흐름 표(-F)가 3단계의 남은 조각이다. 대역 안의
+		 * 목적지는 IPv4 짝으로 세션을 찾는다. */
+		if (!tun6_v4_of(ip + 24, &inner) || !tun6_v4_of(ip + 8, &from) ||
+				tun_subnet_of(from).s_addr != tun_subnet_of(inner).s_addr) {
+			LOG_VERBOSE("[skip] IPv6 from the tun outside the tunnel prefix (%d bytes)\n", n);
+			return;
+		}
+	}
+	else if (n < IP_MIN_HDR || IP_VERSION(ip) != 4) {
+		LOG_LIMITED(LOG_DROP, "[skip] non-IP (ver=%d, %d bytes)\n",
 				IP_VERSION(ip), n);
 		return;
 	}
-
-	memcpy(&inner, ip + IP_DST_OFF, IP_ADDR_LEN);
+	else {
+		memcpy(&inner, ip + IP_DST_OFF, IP_ADDR_LEN);
+		memcpy(&from, ip + IP_SRC_OFF, IP_ADDR_LEN);
+	}
 
 	TABLE_RDLOCK();
 	peer = peer_lookup(inner);
@@ -1767,7 +1849,6 @@ static void tun_in(int32_t sock, uint8_t *packet, size_t cap, int n)
 
 	/* 서버 쪽에서 먼저 클라이언트로 거는 연결은 들이지 않는다 (-F). 터널 대역 안에서 오는 것은 다른
 	 * 클라이언트가 보내 그쪽의 ACL 을 이미 지났거나, 서버 자신의 터널 주소다. */
-	memcpy(&from, ip + IP_SRC_OFF, IP_ADDR_LEN);
 	if (flow_enabled() && tun_subnet_of(from).s_addr != tun_subnet_of(inner).s_addr &&
 			!flow_inbound_ok(ip, n)) {
 		TABLE_UNLOCK();
@@ -1932,9 +2013,15 @@ int main(int argc, char *argv[])
 		return serverkey_generate(argv[2]) == 0 ? 0 : 1;
 	}
 
-	while ((opt = getopt(argc, argv, "s:n:m:a:e:u:d:k:H:L:S:D:R:w:t:r:Fv")) != -1) {
+	while ((opt = getopt(argc, argv, "s:n:m:a:e:u:d:k:H:L:S:D:R:w:t:r:6:Fv")) != -1) {
 		if (opt == 's') {
 			status_path = optarg;
+		}
+		else if (opt == '6') {
+			if (tun6_set_prefix(optarg) < 0) {
+				fprintf(stderr, "invalid tunnel IPv6 prefix (a ULA /64 such as fd12:3456:789a::/64) : %s\n", optarg);
+				return 1;
+			}
 		}
 		else if (opt == 'e') {
 			enroll_path = optarg;
@@ -2049,7 +2136,7 @@ int main(int argc, char *argv[])
 	}
 
 	if (argc != 3 && argc != 4) {
-		fprintf(stderr, "usage: %s [-s status-socket] [-a audit-log] [-e enroll-file] [-u idp-file] [-d dns-file] [-k server-key] [-H acl-hosts] [-n tunnel-prefix-len] [-m tunnel-mtu] [-L session-lifetime-sec] [-S sessions] [-D devices] [-R acl-rules] [-w workers] [-r auth-per-sec] [-F] [-t tcp-port] [-v] <port> <device-file> [acl-file]\n", argv[0]);
+		fprintf(stderr, "usage: %s [-s status-socket] [-a audit-log] [-e enroll-file] [-u idp-file] [-d dns-file] [-k server-key] [-H acl-hosts] [-n tunnel-prefix-len] [-m tunnel-mtu] [-L session-lifetime-sec] [-S sessions] [-D devices] [-R acl-rules] [-w workers] [-r auth-per-sec] [-F] [-t tcp-port] [-6 ipv6-prefix] [-v] <port> <device-file> [acl-file]\n", argv[0]);
 		fprintf(stderr, "       -L: re-key every session after this many seconds (default %d)\n", SESSION_LIFETIME_SEC);
 		fprintf(stderr, "       -S: concurrent sessions the table holds (default %d, at most %d);\n", PEERS_DEFAULT, PEERS_LIMIT);
 		fprintf(stderr, "           when full, a new session takes the slot of the one idle longest\n");
@@ -2067,6 +2154,8 @@ int main(int argc, char *argv[])
 		fprintf(stderr, "           written by ztgate_hosts.py); read with the ACL\n");
 		fprintf(stderr, "       -k: the server key; needed for p256: devices and for enrollment (-e)\n");
 		fprintf(stderr, "       %s genkey <server-key>   make the server key once\n", argv[0]);
+		fprintf(stderr, "       -6: carry IPv6 in the tunnel; a ULA /64 (fd12:3456:789a::/64). A device's\n");
+		fprintf(stderr, "           address is the prefix with its IPv4 tunnel address at the end\n");
 		fprintf(stderr, "       -n, -m: what the tun device is configured with (default /24, mtu %d);\n", TUN_MTU);
 		fprintf(stderr, "               they are pushed to every client\n");
 		fprintf(stderr, "       %s selftest\n", argv[0]);
@@ -2229,6 +2318,11 @@ int main(int argc, char *argv[])
 	sock = workers[0].sock;
 
 	printf("tun device: %s (fd=%d)\n", ifname, tun_fd);
+	if (tun6_enabled()) {
+		char p6[64];
+
+		printf("tunnel IPv6 prefix: %s\n", tun6_prefix_str(p6));
+	}
 	printf("listening on UDP 0.0.0.0:%d%s\n", port, nworkers > 1 ? "" : "");
 	if (nworkers > 1) {
 		printf("workers: %d\n", nworkers);

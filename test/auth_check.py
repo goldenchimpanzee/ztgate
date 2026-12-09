@@ -63,6 +63,7 @@ TUN_IP = socket.inet_aton("10.0.0.3")
 DEV2_ID = bytes(range(0x20, 0x30))
 DEV2_KEY = bytes(range(0x60, 0x80))
 TUN2_IP = socket.inet_aton("10.0.0.4")
+TUN6 = "fd5a:7467:6174::"      # ipv6_tests 의 -6 대역. 기기 주소는 이 뒤에 IPv4 터널 주소를 붙인 것 (tun6.h)
 
 failed = 0
 
@@ -643,15 +644,30 @@ def data(idx, counter, inner, key=None, tamper=None):
     return tamper(pkt) if tamper else pkt
 
 
+def echo6_request(src, dst, seq):
+    """IPv6 + ICMPv6 echo request 한 개. 체크섬은 IPv6 의사 머리까지 덮는다 (RFC 8200 8.1)."""
+    icmp = struct.pack("!BBHHH", 128, 0, 0, 0x4d56, seq) + b"ztgate auth_check"
+    pseudo = src + dst + struct.pack("!I3xB", len(icmp), 58)
+    icmp = icmp[:2] + struct.pack("!H", checksum(pseudo + icmp)) + icmp[4:]
+    return struct.pack("!IHBB16s16s", 0x60000000, len(icmp), 58, 64, src, dst) + icmp
+
+
+def tun6(v4):
+    """IPv4 터널 주소의 IPv6 짝 (16바이트)."""
+    return socket.inet_pton(socket.AF_INET6, TUN6) [:12] + socket.inet_aton(v4)
+
+
 def describe_data(r):
-    """DATA 로 돌아온 inner 패킷이 ICMP echo reply 인지."""
+    """DATA 로 돌아온 inner 패킷이 ICMP / ICMPv6 echo reply 인지."""
     if r is None:
         return "no response"
     msg_type, idx, inner = r
     if msg_type != DATA or inner is None:
         return describe(r)
-    if len(inner) >= 28 and inner[9] == 1 and inner[20] == 0:
+    if len(inner) >= 28 and inner[0] >> 4 == 4 and inner[9] == 1 and inner[20] == 0:
         return "echo reply"
+    if len(inner) >= 48 and inner[0] >> 4 == 6 and inner[6] == 58 and inner[40] == 129:
+        return "echo6 reply"
     return "DATA (not an echo reply)"
 
 
@@ -712,13 +728,16 @@ def data_tests():
                send(data(sidx, None, ping(11, TUN2_IP))), "no response")
 
 
-def setup_tun(log):
-    """서버가 만든 tun 에 터널 주소를 붙인다. test/server.sh 의 setup_if 와 같은 일이다."""
+def setup_tun(log, ipv6=False):
+    """서버가 만든 tun 에 터널 주소를 붙인다. test/server.sh 의 setup_if 와 같은 일이다.
+    ipv6 면 서버의 IPv6 터널 주소(대역 + 10.0.0.1)도 붙인다 (mcp/service.sh 가 하는 일)."""
     log.seek(0)
     for line in log.read().decode().splitlines():
         if line.startswith("tun device: "):
             dev = line.split()[2]
             subprocess.run(["ip", "addr", "add", "10.0.0.1/24", "dev", dev], check=True)
+            if ipv6:
+                subprocess.run(["ip", "-6", "addr", "add", TUN6 + "a00:1/64", "dev", dev, "nodad"], check=True)
             subprocess.run(["ip", "link", "set", dev, "mtu", "1400", "up"], check=True)
             return dev
     sys.exit("tun device name not found in the server log")
@@ -837,7 +856,7 @@ class Server:
         time.sleep(0.7)
         if self.proc.poll() is not None:
             sys.exit("server failed to start:\n" + self.text())
-        setup_tun(self.log)
+        setup_tun(self.log, "-6" in opts)
 
     def text(self):
         self.log.seek(0)
@@ -2227,6 +2246,74 @@ def rekey_v9_tests(path):
     return srv
 
 
+def tunnel6_tests(path):
+    """터널 안 IPv6 의 첫 조각 (-6, ADR 0018). 기기의 IPv6 주소는 IPv4 터널 주소에서 만들어 v11 설정에
+    실리고, 서버는 터널 대역 안의 IPv6 를 나른다. ACL 에는 아직 IPv6 규칙이 없어 규칙 파일이 있으면 모두
+    막는다. -6 이 없는 서버는 IPv6 를 나르지 않는다."""
+    global VERSION
+    for bad in ("fd00::/48", "2001:db8::/64", "fd00::1/64", "fd00::", "x/64"):
+        r = subprocess.run([SERVER, "-6", bad, str(PORT), path], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        expect("ipv6: -6 %s refused" % bad, r.returncode != 0 and b"invalid tunnel IPv6 prefix" in r.stdout, True)
+
+    me, other, server6 = tun6("10.0.0.3"), tun6("10.0.0.4"), tun6("10.0.0.1")
+    outside = socket.inet_pton(socket.AF_INET6, "fd00::1")
+
+    srv = Server(path, opts=["-6", TUN6 + "/64"])
+    try:
+        c = Client()
+        send = lambda pkt: (c.send(pkt), c.recv())[1]
+        idx = session(c)
+        expect("ipv6: the config carries the device's IPv6 address", c.config,
+               "10.0.0.3/24 mtu 1400 routes - ipv6 %sa00:3/64 routes -" % TUN6)
+        check_data("ipv6: ping6 the server's tunnel address",
+                   send(data(idx, None, echo6_request(me, server6, 1))), "echo6 reply")
+        check_data("ipv6: source is another device's address",
+                   send(data(idx, None, echo6_request(other, server6, 2))), "no response")
+        before = len(srv.text())
+        check_data("ipv6: outside the tunnel prefix, no acl file",
+                   send(data(idx, None, echo6_request(me, outside, 3))), "no response")
+        expect("ipv6: ...denied as outside the tunnel subnet",
+               "fd00::1 proto=58" in srv.text()[before:] and "outside the tunnel subnet" in srv.text()[before:], True)
+        allowed = [e for e in srv.events() if e["event"] == "access" and e["dst"] == TUN6 + "a00:1"]
+        expect("ipv6: the audit log names the IPv6 destination", [(e["proto"], e["verdict"]) for e in allowed],
+               [(58, "allow")])
+
+        VERSION = 10
+        try:
+            c10 = Client()
+            session(c10)
+            expect("ipv6: a v10 session gets no IPv6 part", c10.config, "10.0.0.3/24 mtu 1400 routes -")
+        finally:
+            VERSION = 11
+    finally:
+        srv.stop()
+
+    fd, acl_path = tempfile.mkstemp(prefix="acl.", suffix=".conf")
+    with os.fdopen(fd, "w") as f:
+        f.write("10.0.0.0/24 10.0.0.1 icmp any allow\n")
+    srv = Server(path, acl_path, opts=["-6", TUN6 + "/64"])
+    try:
+        c = Client()
+        idx = session(c)
+        before = len(srv.text())
+        check_data("ipv6: with an acl file every IPv6 packet is denied (no IPv6 rules yet)",
+                   (c.send(data(idx, None, echo6_request(me, server6, 4))), c.recv())[1], "no response")
+        expect("ipv6: ...and says so", "no IPv6 rules yet" in srv.text()[before:], True)
+    finally:
+        srv.stop()
+        os.unlink(acl_path)
+
+    srv = Server(path)
+    c = Client()
+    idx = session(c)
+    check_data("ipv6: a server without -6 does not carry IPv6",
+               (c.send(data(idx, None, echo6_request(me, server6, 5))), c.recv())[1], "no response")
+    expect("ipv6: ...and says why", "the server has no IPv6 prefix (-6)" in srv.text(), True)
+    expect("ipv6: ...and the config has no IPv6 address", c.config, "10.0.0.3/24 mtu 1400 routes -")
+    srv.stop()
+    return srv
+
+
 def version_tests(path):
     """이전 버전(v9, v10)의 클라이언트 (docs/decisions/0012, 0018). 서버는 세션을 연 버전으로 답하고,
     v9 / v10 세션의 터널 설정에는 IPv6 부분을 붙이지 않는다. v11 세션에는 붙인다 (지금은 비어 있다).
@@ -2816,6 +2903,7 @@ def main():
         logs.append(shutdown_tests(path).text())
         logs.append(rekey_tests(path).text())
         logs.append(version_tests(path).text())
+        logs.append(tunnel6_tests(path).text())
         logs.append(dns_tests(path).text())
         logs.append(tag_tests(path).text())
         logs.append(flow_tests(path).text())
