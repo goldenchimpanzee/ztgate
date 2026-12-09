@@ -70,7 +70,7 @@ if ! sudo test -e /etc/ztgate-deploy/deploy.conf; then
 		'#   TAGS      배포할 수 있는 태그. 비우면 받지 않는다' \
 		'#   KEEP      되돌리기에 쓰려고 보관할 패키지 수 (1..50). 지금 것과 이전 것은 늘 남는다' \
 		'# 같은 폴더에 allowed_signers 를 두면 그 키로 서명한 커밋만 깐다 (git verify-commit, gpg.format=ssh).' \
-		'REPO=https://github.com/k1msatgat/ztgate.git' \
+		'REPO=https://github.com/goldenchimpanzee/ztgate.git' \
 		'BRANCHES=*' \
 		'TAGS=v*' \
 		'KEEP=5' | sudo install -m 600 /dev/stdin /etc/ztgate-deploy/deploy.conf

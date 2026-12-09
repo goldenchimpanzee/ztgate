@@ -4,7 +4,7 @@ Version:        @VERSION@
 Release:        @RELEASE@
 Summary:        ztgate ZTNA server
 License:        Proprietary
-URL:            https://github.com/k1msatgat/ztgate
+URL:            https://github.com/goldenchimpanzee/ztgate
 Requires:       openssl-libs >= 3.0, iproute, python3
 Requires(post): shadow-utils
 Recommends:     nftables, nodejs, rsync

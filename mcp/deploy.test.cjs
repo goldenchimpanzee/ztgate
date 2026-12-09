@@ -8,11 +8,11 @@ const d = require('./deploy.cjs');
 const C40 = (c) => c.repeat(40);
 
 test('deploy.conf: defaults, keys, and refusals', () => {
-	assert.deepEqual(d.parseConf('# empty\n'), { repo: 'https://github.com/k1msatgat/ztgate.git', branches: ['*'], tags: ['v*'], keep: 5 });
+	assert.deepEqual(d.parseConf('# empty\n'), { repo: 'https://github.com/goldenchimpanzee/ztgate.git', branches: ['*'], tags: ['v*'], keep: 5 });
 	assert.deepEqual(d.parseConf('REPO=file:///srv/r.git\nBRANCHES=main  wip/*\nTAGS=\nKEEP=3\n'),
 		{ repo: 'file:///srv/r.git', branches: ['main', 'wip/*'], tags: [], keep: 3 });
 	assert.equal(d.parseConf('REPO=/srv/r.git').repo, '/srv/r.git');
-	for (const bad of ['FOO=1', 'REPO=git@github.com:k1msatgat/ztgate.git', 'REPO=http://example.com/x.git',
+	for (const bad of ['FOO=1', 'REPO=git@github.com:goldenchimpanzee/ztgate.git', 'REPO=http://example.com/x.git',
 		'REPO=https://example.com/x.git;rm', 'KEEP=0', 'KEEP=51', 'BRANCHES=a*b*', 'BRANCHES=../x', 'BRANCHES=-x', 'just text']) {
 		assert.throws(() => d.parseConf(bad), d.DeployError, bad);
 	}

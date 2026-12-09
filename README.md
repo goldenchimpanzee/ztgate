@@ -2,7 +2,7 @@
 
 <img src="docs/assets/banner.svg" alt="ztgate, Linux에서 C로 만든 L3 VPN + ZTNA 접근 제어. 등록된 기기만 들어오고, 들어온 뒤에도 계속 확인하고, 허락한 곳에만 닿는다." width="100%">
 
-[![ci](https://github.com/k1msatgat/ztgate/actions/workflows/ci.yml/badge.svg)](https://github.com/k1msatgat/ztgate/actions/workflows/ci.yml)
+[![ci](https://github.com/goldenchimpanzee/ztgate/actions/workflows/ci.yml/badge.svg)](https://github.com/goldenchimpanzee/ztgate/actions/workflows/ci.yml)
 ![server](https://img.shields.io/badge/server-Linux%20%C2%B7%20C%20%C2%B7%20epoll-0F1E36)
 ![client](https://img.shields.io/badge/client-Linux%20%C2%B7%20Windows-0F1E36)
 ![crypto](https://img.shields.io/badge/crypto-ECDH%20P--256%20%C2%B7%20AES--256--GCM-1E4E8C)

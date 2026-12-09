@@ -4,7 +4,7 @@ Version:        @VERSION@
 Release:        @RELEASE@
 Summary:        ztgate app connector
 License:        Proprietary
-URL:            https://github.com/k1msatgat/ztgate
+URL:            https://github.com/goldenchimpanzee/ztgate
 Requires:       openssl-libs >= 3.0, nftables, bash
 # 미리 빌드한 실행 파일을 담는다. 하드닝 플래그는 Makefile 이 넣고 디버그 정보는 connector-stage.sh 가 뗀다.
 %global debug_package %{nil}

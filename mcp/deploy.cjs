@@ -56,7 +56,7 @@ const SYNC_MARK = `${SERVER_ETC}/.sync-primary`;
 const STATUS_SOCK = '/run/ztgate/status.sock';
 const AUDIT_FILE = '/var/log/ztgate/audit.log';
 
-const DEFAULT_REPO = 'https://github.com/k1msatgat/ztgate.git';
+const DEFAULT_REPO = 'https://github.com/goldenchimpanzee/ztgate.git';
 const SETTLE_SEC = 15;
 const START_DEADLINE_SEC = 60;
 const WAIT_MAX_SEC = 150;

@@ -34,7 +34,7 @@ LOGO = ROOT / "docs" / "assets" / "logo.svg"
 VERSION = ROOT / "VERSION"
 PDF = GUIDE / "ztgate-guide.pdf"
 MANIFEST = GUIDE / "ztgate-guide.sources.sha256"
-REPO_URL = "https://github.com/k1msatgat/ztgate/blob/main/"
+REPO_URL = "https://github.com/goldenchimpanzee/ztgate/blob/main/"
 REBUILD = "python3 tools/docs/build_guide.py"
 
 # 책의 차례. (머리에 붙는 부의 이름, 원본)

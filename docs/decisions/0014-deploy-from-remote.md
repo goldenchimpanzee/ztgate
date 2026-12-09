@@ -29,7 +29,7 @@ AI 클라이언트는 ssh stdio 의 MCP 로 서버를 다룬다. 시험과 운�
 
 ### 신뢰의 뿌리
 
-이 장비의 root 권한은 `/etc/ztgate-deploy/deploy.conf` 의 `REPO` 에서 `BRANCHES` 와 `TAGS` 로 닿는 커밋에 있다. 그 ref 에 push 할 수 있는 사람이 곧 이 장비의 root 다. 지금은 GitHub 계정 `k1msatgat`, GitHub 자신, github.com 의 TLS 다. 같은 폴더에 `allowed_signers` 를 두면 그 키로 서명한 커밋만 깔고, 뿌리는 서명 키로 좁아진다.
+이 장비의 root 권한은 `/etc/ztgate-deploy/deploy.conf` 의 `REPO` 에서 `BRANCHES` 와 `TAGS` 로 닿는 커밋에 있다. 그 ref 에 push 할 수 있는 사람이 곧 이 장비의 root 다. 지금은 GitHub 계정 `goldenchimpanzee`, GitHub 자신, github.com 의 TLS 다. 같은 폴더에 `allowed_signers` 를 두면 그 키로 서명한 커밋만 깔고, 뿌리는 서명 키로 좁아진다.
 
 - `deploy.conf` 는 root 소유이고 남이 쓸 수 없어야 하며, 서버 계정이 쓸 수 있는 `/etc/ztgate` 밖에 있다. KEY=VALUE 로만 읽는다.
 - 호출한 쪽의 `ref` 는 네트워크에 닿지 않는다. 가져오기의 refspec 은 `deploy.conf` 에서만 나오고, SHA 로는 가져오지 않는다. GitHub 는 포크의 커밋도 부모 저장소 주소로 내주므로, SHA 로 가져오면 아무나 연 PR 의 코드를 root 로 돌릴 수 있다. 커밋 id 는 허용된 ref 에서 닿아야 한다.

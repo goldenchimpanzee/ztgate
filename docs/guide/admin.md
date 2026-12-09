@@ -6,7 +6,7 @@
 
 ## 설치 파일 받기
 
-ztgate 는 버전마다 설치 파일을 GitHub 릴리스로 냅니다. 가장 새 버전은 [https://github.com/k1msatgat/ztgate/releases/latest](https://github.com/k1msatgat/ztgate/releases/latest) 에서 받습니다. 지난 버전은 [https://github.com/k1msatgat/ztgate/releases](https://github.com/k1msatgat/ztgate/releases) 에 있습니다.
+ztgate 는 버전마다 설치 파일을 GitHub 릴리스로 냅니다. 가장 새 버전은 [https://github.com/goldenchimpanzee/ztgate/releases/latest](https://github.com/goldenchimpanzee/ztgate/releases/latest) 에서 받습니다. 지난 버전은 [https://github.com/goldenchimpanzee/ztgate/releases](https://github.com/goldenchimpanzee/ztgate/releases) 에 있습니다.
 
 | 파일 | 용도 |
 |---|---|
