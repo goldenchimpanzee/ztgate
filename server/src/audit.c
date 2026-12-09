@@ -8,6 +8,7 @@
 #include <unistd.h>
 
 #include "audit.h"
+#include "ippkt.h"
 #include "idp.h"
 #include "common.h"
 #include "device.h"
@@ -216,34 +217,26 @@ void audit_auth_denied(const uint8_t id[DEVICE_ID_LEN], const net_ep_t *src, uin
 
 void audit_access(peer_t *peer, const uint8_t *ip, int len, int allowed, const char *why)
 {
-	char ib[INET_ADDRSTRLEN];
-	struct in_addr dst;
+	char ib[IPPKT_ADDR_STRLEN];
 	audit_flow_t *f;
-	uint16_t dport = 0;
+	uint16_t dport;
 	uint8_t proto;
+	ip_pkt_t pk;
 	time_t now;
-	int ihl;
 	int i;
 
-	if (out == NULL || len < IP_MIN_HDR) {
+	/* 머리와 길이는 받은 패킷이 말하는 값이라 ip_parse 가 패킷 안에서만 읽는다. 포트는 첫
+	 * 조각이고 상위 머리가 패킷 안에 있을 때만 적는다 (IPv6 는 확장 헤더를 지난 뒤). */
+	if (out == NULL || len <= 0 || ip_parse(ip, (size_t)len, &pk) < 0) {
 		return;
 	}
-
-	memcpy(&dst, ip + IP_DST_OFF, IP_ADDR_LEN);
-	proto = ip[IP_PROTO_OFF];
-
-	/* 길이는 받은 패킷이 말하는 값이라 그대로 믿지 않는다. */
-	ihl = IP_IHL(ip);
-	if ((proto == 6 || proto == 17) && IP_FRAG_OFF(ip) == 0 && ihl >= IP_MIN_HDR &&
-			len >= ihl + L4_DPORT_OFF + L4_PORT_LEN) {
-		memcpy(&dport, ip + ihl + L4_DPORT_OFF, L4_PORT_LEN);
-		dport = ntohs(dport);
-	}
+	proto = pk.proto;
+	dport = pk.has_ports ? pk.dport : 0;
 
 	now = mono_now();
 	for (i = 0; i < AUDIT_FLOWS; i++) {
 		f = &peer->flows[i];
-		if (f->used && f->dst == dst.s_addr && f->proto == proto && f->dport == dport &&
+		if (f->used && ip_addr_equal(&f->dst, &pk.dst) && f->proto == proto && f->dport == dport &&
 				f->allowed == (uint8_t)allowed) {
 			if (now - f->at < ACCESS_REPEAT_SEC) {
 				return;
@@ -262,7 +255,7 @@ void audit_access(peer_t *peer, const uint8_t *ip, int len, int allowed, const c
 
 	f = &peer->flows[i];
 	f->used = 1;
-	f->dst = dst.s_addr;
+	f->dst = pk.dst;
 	f->proto = proto;
 	f->dport = dport;
 	f->allowed = (uint8_t)allowed;
@@ -270,7 +263,7 @@ void audit_access(peer_t *peer, const uint8_t *ip, int len, int allowed, const c
 
 	begin("access");
 	session_fields(peer);
-	field("\"dst\":\"%s\",\"proto\":%u,\"dport\":%u", ip_str(dst, ib), proto, dport);
+	field("\"dst\":\"%s\",\"proto\":%u,\"dport\":%u", ip_addr_str(&pk.dst, ib), proto, dport);
 	field("\"verdict\":\"%s\"", allowed ? "allow" : "deny");
 	if (!allowed && why != NULL) {
 		field("\"why\":\"%s\"", why);

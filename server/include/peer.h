@@ -7,6 +7,7 @@
 #include <netinet/in.h>
 
 #include "proto.h"
+#include "ippkt.h"
 #include "tcp.h"
 #include "secure.h"
 #include "policy.h"
@@ -23,7 +24,7 @@
 #define AUDIT_FLOWS 8
 
 typedef struct audit_flow {
-    uint32_t dst;
+    ip_addr_t dst;	/* IPv4 / IPv6 */
     uint16_t dport;
     uint8_t proto;
     uint8_t allowed;
