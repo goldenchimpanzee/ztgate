@@ -3,8 +3,12 @@
  *   clang -fsanitize=fuzzer,address,undefined ...   libFuzzer 로 (CI 의 fuzz 작업)
  *   gcc -DFUZZ_STANDALONE -fsanitize=address ...    파일들을 한 번씩 돌린다 (재현용)
  *
- * 대상: 헤더 / 데이터 / 포스처 / 터널 설정 디코더, 터널 안 IP 패킷(ip_parse), JSON 파서와 꺼내 쓰는 함수, devices.conf 와
- * acl.conf 한 줄. 서버가 인증 전에 읽는 것과 관리자가 고친 파일을 다시 읽는 것이다. */
+ * 대상: 헤더 / 데이터 / 포스처 / 터널 설정 디코더, 터널 안 IP 패킷(ip_parse), 흐름 표(-F)가 서버 쪽에서 온 패킷과
+ * 그 안에 담긴 ICMP / ICMPv6 오류의 원래 패킷을 읽는 것, JSON 파서와 꺼내 쓰는 함수, devices.conf, acl.conf, dns.conf.
+ * 서버가 인증 전에 읽는 것, 터널 너머에서 오는 것, 관리자가 고친 파일을 다시 읽는 것이다.
+ *
+ * 첫 바이트 % 7 이 대상이고, 5 와 6 은 첫 바이트 / 7 의 홀짝으로 한 번 더 나뉜다: 5 는 ip_parse, 12 는 흐름 표,
+ * 6 은 devices.conf / acl.conf(둘째 바이트의 홀짝), 13 은 dns.conf. */
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -18,6 +22,8 @@
 #include "device.h"
 #include "acl.h"
 #include "ippkt.h"
+#include "flow.h"
+#include "dns.h"
 
 #define TOKENS 128
 
@@ -111,6 +117,16 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 		ip_pkt_t pk;
 		char a[IPPKT_ADDR_STRLEN];
 
+		if ((data[0] / 7) % 2) {
+			/* 흐름 표: 같은 바이트를 클라이언트가 보낸 것으로 적고, 서버 쪽에서 온 것으로 판정한다. 오류
+			 * 패킷이면 그 안의 원래 패킷을 읽는다. 판정 결과는 보지 않는다 (읽는 범위만 본다). */
+			if (!flow_enabled()) {
+				flow_enable();
+			}
+			flow_outbound(in, (int)n);
+			flow_inbound_ok(in, (int)n);
+			break;
+		}
 		if (ip_parse(in, n, &pk) == 0) {
 			if (pk.l4_off >= 0 && (size_t)pk.l4_off > n) {
 				abort();
@@ -130,6 +146,10 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 		}
 		break;
 	default:
+		if ((data[0] / 7) % 2) {
+			fuzz_file(dns_load, in, n);
+			break;
+		}
 		s = malloc(n + 1);
 		if (s != NULL) {
 			memcpy(s, in, n);
