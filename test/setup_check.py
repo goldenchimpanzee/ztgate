@@ -22,7 +22,8 @@ CLI = os.path.join(ROOT, "tools", "cli", "ztgate")
 
 # packaging/postinst.sh 가 처음 만드는 server.env
 FRESH = ("PORT=9000\nTUN_IP=10.0.0.1\nPREFIX=24\nMTU=1400\n# FORWARD_OUT=eth0\n# SESSION_LIFETIME=3600\n"
-         "# TCP_PORT=9000\n# WORKERS=1\n# STATEFUL=1\n# PUBLIC_ADDRESS=vpn.example.com\n")
+         "# TCP_PORT=9000\n# WORKERS=1\n# STATEFUL=1\n# PUBLIC_ADDRESS=vpn.example.com\n"
+         "# TUN6_PREFIX=fd3c:9a1b:44e2::/64\n")
 
 STUB_HEAD = r'''#!PYTHON
 import json, os, sys
@@ -215,7 +216,7 @@ def main():
     expect("every key: PORT, TUN_IP, PREFIX edited in place", lines[:4], ["PORT=9443", "TUN_IP=10.8.0.1", "PREFIX=16", "MTU=1400"])
     expect("every key: commented hints become the setting where they were",
            lines[4:], ["FORWARD_OUT=eth0", "SESSION_LIFETIME=7200", "TCP_PORT=9443", "# WORKERS=1", "# STATEFUL=1",
-                       "PUBLIC_ADDRESS=vpn.example.com,203.0.113.5"])
+                       "PUBLIC_ADDRESS=vpn.example.com,203.0.113.5", "# TUN6_PREFIX=fd3c:9a1b:44e2::/64"])
     expect("every key: dns.conf with normalised domain",
            [x for x in w.read("dns.conf").splitlines() if not x.startswith("#")], ["server 10.101.0.53", "domain corp.example"])
     expect("every key: files stay 600", [oct(os.stat(os.path.join(w.etc, n)).st_mode & 0o777) for n in ("server.env", "dns.conf")],

@@ -11,6 +11,8 @@
 # MAX_SESSIONS=<수> 가 있으면 동시 세션을 그만큼 받는다 (vpn_server -S, 기본 4096, 많아야 65536).
 # MAX_DEVICES=<수> 가 있으면 기기 목록에 그만큼 둘 수 있다 (vpn_server -D, 기본 4096).
 # MAX_RULES=<수> 가 있으면 ACL 에 그만큼 둘 수 있다 (vpn_server -R, 기본 1024).
+# TUN6_PREFIX=fdXX:XXXX:XXXX::/64 가 있으면 터널 안 IPv6 를 나른다 (vpn_server -6, ADR 0018). tun-up 이
+# 서버의 IPv6 터널 주소(그 대역 + TUN_IP)를 붙이고, FORWARD_OUT 이 있으면 IPv6 도 내보낸다.
 
 set -eu
 
@@ -70,6 +72,55 @@ EOF
 	echo "forward: $net -> $FORWARD_OUT (masquerade), replies only on the way back"
 }
 
+# IPv6 판 (TUN6_PREFIX 가 있을 때). 규칙은 IPv4 와 같고, 내보낼 때 NAT66(masquerade)으로 이 장비의
+# 주소로 바꾼다 — ULA 대역의 경로를 바깥 라우터에 더하지 않아도 되게 한다 (ADR 0018).
+#
+# 전달을 켜면 커널은 그 인터페이스의 라우터 광고(RA)를 더 받지 않는다 (accept_ra=1 일 때). 이 장비의
+# IPv6 주소를 SLAAC 로 받는 곳에서는 주소가 사라질 수 있어, FORWARD_OUT 의 accept_ra 가 1 이면 2 로
+# 올려 전달 중에도 받게 한다.
+forward6_up() {
+	local dev=$1 ra=/proc/sys/net/ipv6/conf/$FORWARD_OUT/accept_ra
+
+	if [ -r "$ra" ] && [ "$(cat "$ra")" = 1 ]; then
+		sysctl -qw "net.ipv6.conf.$FORWARD_OUT.accept_ra=2"
+	fi
+	sysctl -qw net.ipv6.conf.all.forwarding=1
+
+	nft -f - <<EOF
+table ip6 ztgate6
+delete table ip6 ztgate6
+table ip6 ztgate6 {
+	chain forward {
+		type filter hook forward priority filter; policy accept;
+		iifname "$dev" oifname "$dev" accept
+		iifname "$dev" oifname "$FORWARD_OUT" accept
+		iifname "$FORWARD_OUT" oifname "$dev" ct state established,related accept
+		iifname "$dev" drop
+		oifname "$dev" drop
+	}
+	chain postrouting {
+		type nat hook postrouting priority srcnat; policy accept;
+		ip6 saddr $TUN6_PREFIX oifname "$FORWARD_OUT" masquerade
+	}
+}
+EOF
+	echo "forward: $TUN6_PREFIX -> $FORWARD_OUT (masquerade), replies only on the way back"
+}
+
+# 서버의 IPv6 터널 주소: 대역(…::/64)의 끝에 TUN_IP 의 32비트를 붙인다. 10.0.0.1 이면 …::a00:1.
+tun6_addr() {
+	local a b c d
+
+	case "$TUN6_PREFIX" in
+	*::/64) ;;
+	*) echo "TUN6_PREFIX=$TUN6_PREFIX: write it as a ULA /64 ending in ::/64 (fd12:3456:789a::/64)" >&2; exit 1 ;;
+	esac
+	IFS=. read -r a b c d <<EOF
+$TUN_IP
+EOF
+	printf '%s%x:%x\n' "${TUN6_PREFIX%/64}" $((a * 256 + b)) $((c * 256 + d))
+}
+
 case "${1:-}" in
 run)
 	# 상태 소켓은 RuntimeDirectory(/run/ztgate, ztgate 소유 700) 안에 둔다. ztgate_ctl 이 읽는다.
@@ -113,6 +164,11 @@ run)
 		args+=(-R "$MAX_RULES")
 	fi
 
+	# 터널 안 IPv6. 아래 tun-up 이 같은 대역의 주소를 tun 에 붙인다.
+	if [ -n "${TUN6_PREFIX:-}" ]; then
+		args+=(-6 "$TUN6_PREFIX")
+	fi
+
 	# 내부 DNS 는 dns.conf 가 있을 때만 내려 준다 (README 의 "내부 DNS").
 	if [ -f "$ETC/dns.conf" ]; then
 		args+=(-d "$ETC/dns.conf")
@@ -153,12 +209,19 @@ tun-up)
 	[ -n "$dev" ] || { echo "vpn_server did not open a tun device" >&2; exit 1; }
 
 	ip addr add "$TUN_IP/$PREFIX" dev "$dev"
+	if [ -n "${TUN6_PREFIX:-}" ]; then
+		# 점대점 장치라 주소 중복 검사(DAD)를 기다릴 이웃이 없다. nodad 로 바로 쓴다.
+		ip -6 addr add "$(tun6_addr)/64" dev "$dev" nodad
+	fi
 	ip link set "$dev" mtu "$MTU" up
-	echo "tun up: $dev $TUN_IP/$PREFIX mtu $MTU"
+	echo "tun up: $dev $TUN_IP/$PREFIX${TUN6_PREFIX:+ $(tun6_addr)/64} mtu $MTU"
 
 	# 터널 밖으로의 전달은 server.env 에 FORWARD_OUT 을 적은 경우에만 켠다.
 	if [ -n "${FORWARD_OUT:-}" ]; then
 		forward_up "$dev"
+		if [ -n "${TUN6_PREFIX:-}" ]; then
+			forward6_up "$dev"
+		fi
 	fi
 	;;
 
@@ -166,6 +229,7 @@ forward-down)
 	# 서비스가 내려가면 우리가 넣은 규칙도 뺀다. 남겨 두면 다음에 같은 이름으로 뜬 다른
 	# 인터페이스에 걸린다. 표 하나에 모아 뒀으므로 그 표만 지우면 된다.
 	nft delete table ip ztgate 2>/dev/null || true
+	nft delete table ip6 ztgate6 2>/dev/null || true
 	;;
 
 *)
