@@ -236,6 +236,10 @@ def main():
 
     w.run("--yes", "--dns-server", "10.101.0.54")
     expect("dns server changed: reload, not restart", w.changes(), ["reload ztgate.service"])
+    w.run("--yes", "--dns-server", "10.101.0.54,FD00:101::53")
+    expect("dns: an IPv6 server is written as the server reads it",
+           [x for x in w.read("dns.conf").splitlines() if x.startswith("server")],
+           ["server 10.101.0.54", "server fd00:101::53"])
     w.run("--yes", "--dns-server", "none", "--dns-domain", "none")
     expect("dns off: dns.conf removed and restarted", (w.exists("dns.conf"), w.changes()), (False, ["restart ztgate.service"]))
     with open(os.path.join(w.etc, "dns.conf"), "w") as f:
@@ -278,7 +282,9 @@ def main():
         (["--public-address", "a.com,b.com,c.com,d.com,e.com"], "넷까지"),
         (["--dns-domain", "corp.example"], "서버와 도메인을 함께"),
         (["--dns-server", "10.0.0.53,10.0.0.54,10.0.0.55", "--dns-domain", "corp.example"], "둘까지"),
-        (["--dns-server", "dns.corp", "--dns-domain", "corp.example"], "IPv4"),
+        (["--dns-server", "dns.corp", "--dns-domain", "corp.example"], "IPv4 나 IPv6"),
+        (["--dns-server", "fe80::53", "--dns-domain", "corp.example"], "쓸 수 없는 주소"),
+        (["--dns-server", "fd00::1,fd00::2,fd00::3", "--dns-domain", "corp.example"], "각각 둘까지"),
         (["--session-lifetime", "1"], "2 부터 604800"),
     ]
     for args, why in bad:

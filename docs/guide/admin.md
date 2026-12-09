@@ -83,7 +83,7 @@ make client && packaging/build.sh connector-deb   # 커넥터 패키지. rpm 은
    | `--port`, `--tcp-port` | 기기가 연결하는 UDP 포트와, UDP 를 막는 네트워크의 기기가 쓰는 TCP 포트. Windows 클라이언트는 같은 번호의 TCP 포트로만 바꿔 연결합니다 |
    | `--tunnel` | 터널 안의 서버 주소와 대역 (기본 `10.0.0.1/24`) |
    | `--forward-out` | 터널에서 서버 뒤의 사내망으로 내보낼 인터페이스 |
-   | `--dns-server`, `--dns-domain` | 내부 DNS 서버와 그 서버에 물을 도메인 |
+   | `--dns-server`, `--dns-domain` | 내부 DNS 서버(IPv4, IPv6 각각 둘까지. IPv6 서버는 `TUN6_PREFIX` 를 켰을 때만 기기에 내려감)와 그 서버에 물을 도메인 |
 
 3. 서버 키를 바로 백업합니다 ([설정 백업하기](#설정-백업하기)). 서버 키를 잃으면 모든 기기가 다시 등록해야 합니다.
 

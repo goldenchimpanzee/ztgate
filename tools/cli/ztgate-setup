@@ -8,7 +8,7 @@
     --tcp-port N|none               UDP 가 막힌 네트워크의 기기용 TCP 포트
     --tunnel 주소/N                 터널 안의 서버 주소와 대역 (예: 10.0.0.1/24)
     --forward-out 인터페이스|none   터널에서 서버 뒤의 사내망으로 내보낼 인터페이스
-    --dns-server IP[,IP]|none       내부 DNS 서버 (둘까지). none 이면 dns.conf 를 지운다
+    --dns-server IP[,IP]|none       내부 DNS 서버 (IPv4, IPv6 각각 둘까지). none 이면 dns.conf 를 지운다
     --dns-domain 이름[,이름]        그 DNS 에 물을 도메인 (넷까지)
     --session-lifetime 초|none      세션 키를 바꾸는 주기 (기본 3600)
     --enroll 이름                   다 되면 첫 기기의 등록 코드와 초대 링크를 만든다 (이름은 영문, 숫자, _ . -)
@@ -118,18 +118,20 @@ def lifetime(text):
 
 
 def dns_servers(text):
+    # server/src/dns.c 와 같게: 주소족마다 둘까지, 0.0.0.0 / :: / 링크 로컬은 받지 않는다. IPv6 서버는 서버가
+    # 터널 안 IPv6(TUN6_PREFIX)를 켰을 때 그 기기들에게만 내려간다.
     out = []
     for x in (x.strip() for x in text.split(",") if x.strip()):
         try:
-            ip = ipaddress.IPv4Address(x)
+            ip = ipaddress.ip_address(x)
         except ValueError:
-            raise Bad("DNS 서버는 IPv4 주소입니다: %s" % x)
-        if int(ip) == 0:
-            raise Bad("DNS 서버로 0.0.0.0 은 쓸 수 없습니다")
-        out.append(str(ip))
-    if not 1 <= len(out) <= 2:
-        raise Bad("DNS 서버는 쉼표로 둘까지 적습니다: %s" % text)
-    return (",".join(out),)
+            raise Bad("DNS 서버는 IPv4 나 IPv6 주소입니다: %s" % x)
+        if ip.is_unspecified or (ip.version == 6 and ip.is_link_local) or "%" in x:
+            raise Bad("DNS 서버로 쓸 수 없는 주소입니다: %s" % x)
+        out.append(ip)
+    if not out or any(sum(1 for ip in out if ip.version == v) > 2 for v in (4, 6)):
+        raise Bad("DNS 서버는 쉼표로 IPv4, IPv6 각각 둘까지 적습니다: %s" % text)
+    return (",".join(str(ip) for ip in out),)
 
 
 def dns_domains(text):
@@ -169,7 +171,7 @@ FIELDS = [
     Field("tcp_port", "TCP 포트 (UDP 가 막힌 기기용, none 이면 끔)", ("TCP_PORT",), optional(port)),
     Field("tunnel", "터널 주소/길이", ("TUN_IP", "PREFIX"), tunnel, sep="/"),
     Field("forward_out", "사내망으로 내보낼 인터페이스 (none 이면 내보내지 않음)", ("FORWARD_OUT",), optional(interface)),
-    Field("dns_server", "내부 DNS 서버 (쉼표로 둘까지, none 이면 끔)", ("dns.server",), optional(dns_servers)),
+    Field("dns_server", "내부 DNS 서버 (쉼표로 IPv4, IPv6 각각 둘까지, none 이면 끔)", ("dns.server",), optional(dns_servers)),
     Field("dns_domain", "내부 DNS 에 물을 도메인 (쉼표로 넷까지)", ("dns.domain",), optional(dns_domains)),
     Field("session_lifetime", "세션 키 수명(초)", ("SESSION_LIFETIME",), optional(lifetime), ask=False),
 ]
