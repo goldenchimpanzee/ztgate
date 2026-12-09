@@ -1,0 +1,20 @@
+# ACL 의 host= 이름을 풀어 /etc/ztgate/acl-hosts 를 갈아 끼운다 (tools/hosts/ztgate_hosts.py, ADR 0016).
+# ztgate-hosts.timer 가 1분마다 띄운다.
+#
+#   sudo systemctl enable --now ztgate-hosts.timer
+[Unit]
+Description=Resolve the ztgate ACL host= names
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/etc/ztgate/acl.conf
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I /opt/ztgate/tools/ztgate_hosts.py --reload systemd
+StateDirectory=ztgate-hosts
+StateDirectoryMode=0700
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+ReadWritePaths=/etc/ztgate

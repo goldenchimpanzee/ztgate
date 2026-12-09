@@ -1014,6 +1014,38 @@ def host_tests(dev_path):
         hosts("git.corp.example 10.50.0.999\n")
         expect("host: broken address file, previous rules stay", verdict(udp(53), idx), "passed")
         expect("host: the broken file is named in the log", "bad address '10.50.0.999'" in srv.text(), True)
+
+        # tools/hosts/ztgate_hosts.py 가 이름을 풀어 그 파일을 쓰고 서버에 다시 읽게 하는가.
+        tool = os.path.join(ROOT, "tools", "hosts", "ztgate_hosts.py")
+        state_path = os.path.join(work, "state")
+        with open(acl_path, "w") as f:
+            f.write("10.0.0.0/24 host=LOCALHOST icmp any allow\n"
+                    "10.0.0.0/24 host=gone.invalid icmp any allow\n"
+                    "10.0.0.0/24 host=old.invalid icmp any allow\n")
+        now = time.time()
+        # gone.invalid: 5분 전에 본 주소 (hold 안). old.invalid: 20분 전 (hold 밖). 둘 다 지금은 풀리지 않는다.
+        with open(state_path, "w") as f:
+            json.dump({"gone.invalid": {"10.60.0.1": now - 300}, "old.invalid": {"10.60.0.2": now - 1200}}, f)
+
+        def run_tool():
+            before = len(srv.text())
+            p = subprocess.run([sys.executable, "-I", tool, "--acl", acl_path, "--out", hosts_path, "--state", state_path,
+                                "--reload", "pid:%d" % srv.proc.pid], capture_output=True, text=True, timeout=30)
+            time.sleep(1.5)
+            return p, srv.text()[before:]
+
+        p, log = run_tool()
+        with open(hosts_path) as f:
+            lines = [l for l in f.read().splitlines() if not l.startswith("#")]
+        expect("hosts tool: localhost resolved, lowercased", "localhost 127.0.0.1" in lines, True)
+        expect("hosts tool: a failed name keeps an address seen 5 min ago", "gone.invalid 10.60.0.1" in lines, True)
+        expect("hosts tool: an address older than the hold is dropped", any(l.startswith("old.invalid") for l in lines), False)
+        expect("hosts tool: failures make the exit code 1", p.returncode, 1)
+        expect("hosts tool: the server re-read the ACL", "acl: reloaded" in log, True)
+
+        p, log = run_tool()
+        expect("hosts tool: unchanged on the second run", "unchanged" in p.stdout, True)
+        expect("hosts tool: no reload when unchanged", "acl: reloaded" in log, False)
     finally:
         srv.stop()
         subprocess.run(["rm", "-rf", work])

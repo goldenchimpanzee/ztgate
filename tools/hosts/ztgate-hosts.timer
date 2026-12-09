@@ -1,0 +1,11 @@
+# 이름의 주소가 바뀌면 1분 안에 따라간다. 바뀌지 않았으면 서버에 다시 읽게 하지 않는다.
+[Unit]
+Description=Resolve the ztgate ACL host= names every minute
+
+[Timer]
+OnBootSec=30s
+OnUnitActiveSec=1min
+RandomizedDelaySec=5
+
+[Install]
+WantedBy=timers.target
