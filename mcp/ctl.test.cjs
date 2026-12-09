@@ -32,6 +32,19 @@ test('enroll_create: conditions, tags and connector ranges longer than the serve
 	assert.throws(() => COMMANDS.enroll_create(req), /too long/);
 });
 
+test('enroll_create: connector ranges the server would refuse are refused, IPv6 ones are taken', () => {
+	for (const bad of ['fd00:77::1/64', '::/0', 'fd00::/129', 'fd00::', '10.101.0.7/16', '10.0.0.0/0', 'fe80::/64%eth0']) {
+		assert.throws(() => COMMANDS.enroll_create({ connector: [bad] }), /connector must be/, bad);
+	}
+	/* 대역은 지나고 그 뒤의 길이 검사에서 걸린다 — 받는 대역이다. */
+	const req = {
+		requirements: { firewall: true, antivirus: true, disk: true, min_build: 4294967295 },
+		tags: [1, 2, 3, 4].map((i) => `${'t'.repeat(31)}${i}`),
+		connector: ['fd00:77::/64', 'fd00:78:1:2:3:4:5:0/127', '2001:db8::/32', '::ffff:10.0.0.0/104'],
+	};
+	assert.throws(() => COMMANDS.enroll_create(req), /too long/);
+});
+
 test('acl_set: a host= name the server would refuse is refused', () => {
 	for (const dst of ['host=git_corp', 'host=-git.corp', 'host=', `host=${'a'.repeat(64)}.corp`]) {
 		const rule = { src: 'any', dst, proto: 'tcp', dport: '443', action: 'allow' };

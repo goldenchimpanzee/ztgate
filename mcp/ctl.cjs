@@ -629,22 +629,47 @@ function freeTunnelIp(devices, pending) {
 	fail('no free address left in the tunnel subnet');
 }
 
-/* 커넥터가 맡은 대역: 기기 줄의 connector=10.101.0.0/16 (server/include/device.h). 조건이 아니라
- * 기기의 역할이라 requirements 와 따로 둔다. 서버와 같은 규칙으로 본다 — /0 은 안 되고, 주소의
- * 호스트 부분은 0 이어야 한다. */
+/* 커넥터가 맡은 대역: 기기 줄의 connector=10.101.0.0/16 이나 connector=fd00:10::/64
+ * (server/include/device.h). 조건이 아니라 기기의 역할이라 requirements 와 따로 둔다. 서버와 같은
+ * 규칙으로 본다 — /0 은 안 되고, 주소의 호스트 부분은 0 이어야 한다. */
 const CONNECTOR_MAX_NETS = 4;
 
+/* net.isIPv6 를 지난 글을 16바이트로. 끝에 IPv4 로 적은 것(::ffff:1.2.3.4)도 받는다. */
+function ipv6Bytes(s) {
+	const [head, tail] = s.includes('::') ? s.split('::') : [s, null];
+	const words = (x) => (x === '' ? [] : x.split(':')).flatMap((w) => {
+		if (!w.includes('.')) {
+			return [parseInt(w, 16)];
+		}
+		const n = ipToInt(w);
+		return [Math.floor(n / 65536), n % 65536];
+	});
+	const h = words(head);
+	const t = tail === null ? [] : words(tail);
+	const all = [...h, ...Array(8 - h.length - t.length).fill(0), ...t];
+
+	return all.flatMap((w) => [w >> 8, w & 255]);
+}
+
 function isConnectorNet(s) {
-	if (typeof s !== 'string' || !/^\d+\.\d+\.\d+\.\d+\/\d+$/.test(s)) {
+	const family = cidrFamily(s);
+
+	if ((family !== 4 && family !== 6) || !s.includes('/')) {
 		return false;
 	}
 	const [ip, bits] = s.split('/');
 	const n = Number(bits);
-	if (!isIPv4(ip) || n < 1 || n > 32) {
+	if (n < 1) {
 		return false;
 	}
-	const host = n === 32 ? 0 : (2 ** (32 - n)) - 1;
-	return (ipToInt(ip) % (host + 1)) === 0;
+	if (family === 4) {
+		const host = n === 32 ? 0 : (2 ** (32 - n)) - 1;
+		return (ipToInt(ip) % (host + 1)) === 0;
+	}
+	return ipv6Bytes(ip).every((b, i) => {
+		const keep = i < Math.floor(n / 8) ? 255 : i === Math.floor(n / 8) ? (0xff00 >> (n % 8)) & 255 : 0;
+		return (b & ~keep & 255) === 0;
+	});
 }
 
 /* 줄의 조건 단어들을 connector= 와 나머지로 나눈다. */
@@ -675,7 +700,7 @@ function wantConnector(v) {
 		return [];
 	}
 	if (!Array.isArray(v) || v.length > CONNECTOR_MAX_NETS || !v.every(isConnectorNet)) {
-		fail(`connector must be a list of at most ${CONNECTOR_MAX_NETS} networks like "10.101.0.0/16" (no /0, host bits zero)`);
+		fail(`connector must be a list of at most ${CONNECTOR_MAX_NETS} networks like "10.101.0.0/16" or "fd00:10::/64" (no /0, host bits zero)`);
 	}
 	return v;
 }
