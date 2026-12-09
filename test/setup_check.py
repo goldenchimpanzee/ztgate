@@ -262,6 +262,15 @@ def main():
     expect("dns.conf with comments only: kept, no restart", (code, w.exists("dns.conf"), w.changes()), (0, True, []))
     w.run("--yes", "--dns-server", "10.101.0.53", "--dns-domain", "corp.example")
     expect("...then dns on: the file the server already reads, reload", w.changes(), ["reload ztgate.service"])
+    w.run("--yes", "--dns-fulltunnel", "all")
+    expect("dns fulltunnel all: the line is written, reload",
+           ([x for x in w.read("dns.conf").splitlines() if not x.startswith("#")], w.changes()),
+           (["server 10.101.0.53", "domain corp.example", "fulltunnel all"], ["reload ztgate.service"]))
+    code, out, _ = w.run("--yes", "--dns-server", "10.101.0.54")
+    expect("...and kept when another dns value changes", "fulltunnel all" in w.read("dns.conf"), True)
+    w.run("--yes", "--dns-fulltunnel", "split")
+    expect("dns fulltunnel split: the line goes, reload", ("fulltunnel" in w.read("dns.conf"), w.changes()),
+           (False, ["reload ztgate.service"]))
     w.run("--yes", "--dns-server", "none", "--dns-domain", "none")
     w.run("--yes", "--tcp-port", "none", "--forward-out", "none")
     lines = w.read().splitlines()
@@ -299,6 +308,8 @@ def main():
         (["--dns-server", "dns.corp", "--dns-domain", "corp.example"], "IPv4 나 IPv6"),
         (["--dns-server", "fe80::53", "--dns-domain", "corp.example"], "쓸 수 없는 주소"),
         (["--dns-server", "fd00::1,fd00::2,fd00::3", "--dns-domain", "corp.example"], "각각 둘까지"),
+        (["--dns-fulltunnel", "yes"], "all 이나 split"),
+        (["--dns-fulltunnel", "all"], "내부 DNS 서버가 있어야"),
         (["--session-lifetime", "1"], "2 부터 604800"),
         (["--tunnel6", "2001:db8::/64"], "ULA(fc00::/7)"),
         (["--tunnel6", "fd12::/48"], "ULA 의 /64"),

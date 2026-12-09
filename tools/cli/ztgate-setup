@@ -11,6 +11,7 @@
     --tunnel6 on|접두어/64|none     터널 안 IPv6 (ULA /64). on 이면 설치 때 만들어 둔 대역을 켠다
     --dns-server IP[,IP]|none       내부 DNS 서버 (IPv4, IPv6 각각 둘까지). none 이면 dns.conf 를 지운다
     --dns-domain 이름[,이름]        그 DNS 에 물을 도메인 (넷까지)
+    --dns-fulltunnel all|split      전체 터널 기기가 모든 이름을 내부 DNS 에 묻는가 (기본 split: 도메인만)
     --session-lifetime 초|none      세션 키를 바꾸는 주기 (기본 3600)
     --enroll 이름                   다 되면 첫 기기의 등록 코드와 초대 링크를 만든다 (이름은 영문, 숫자, _ . -)
     --no-firewall                   방화벽은 건드리지 않는다
@@ -169,6 +170,15 @@ def dns_domains(text):
     return (",".join(out),)
 
 
+def dns_fulltunnel(text):
+    # server/src/dns.c 의 fulltunnel 줄. split 은 줄을 적지 않는 것과 같다.
+    if text.lower() == "all":
+        return ("all",)
+    if text.lower() == "split":
+        return (None,)
+    raise Bad("--dns-fulltunnel 은 all 이나 split 입니다: %s" % text)
+
+
 def optional(parse):
     def read(text):
         return (None,) if text.lower() in NONE_WORDS else parse(text)
@@ -196,6 +206,8 @@ FIELDS = [
     Field("tunnel6", "터널 안 IPv6 (on, ULA /64, none 이면 끔)", ("TUN6_PREFIX",), optional(tunnel6), ask=False),
     Field("dns_server", "내부 DNS 서버 (쉼표로 IPv4, IPv6 각각 둘까지, none 이면 끔)", ("dns.server",), optional(dns_servers)),
     Field("dns_domain", "내부 DNS 에 물을 도메인 (쉼표로 넷까지)", ("dns.domain",), optional(dns_domains)),
+    Field("dns_fulltunnel", "전체 터널 기기의 DNS (all 이면 모든 이름을 내부 DNS 로)", ("dns.fulltunnel",),
+          optional(dns_fulltunnel), ask=False),
     Field("session_lifetime", "세션 키 수명(초)", ("SESSION_LIFETIME",), optional(lifetime), ask=False),
 ]
 
@@ -222,13 +234,16 @@ def env_values(lines):
 
 def dns_values(lines):
     if lines is None:
-        return {"dns.server": None, "dns.domain": None}
-    got = {"server": [], "domain": []}
+        return {"dns.server": None, "dns.domain": None, "dns.fulltunnel": None}
+    got = {"server": [], "domain": [], "fulltunnel": []}
     for line in lines:
         words = line.split("#", 1)[0].split()
         if len(words) >= 2 and words[0] in got:
             got[words[0]].append(words[1].lower().rstrip(".") if words[0] == "domain" else words[1])
-    return {"dns.server": ",".join(got["server"]) or None, "dns.domain": ",".join(got["domain"]) or None}
+    # 서버처럼 마지막 fulltunnel 줄이 이긴다.
+    full = "all" if got["fulltunnel"][-1:] == ["all"] else None
+    return {"dns.server": ",".join(got["server"]) or None, "dns.domain": ",".join(got["domain"]) or None,
+            "dns.fulltunnel": full}
 
 
 def default_route_interface():
@@ -269,6 +284,8 @@ def dns_text(values):
     lines = ["# ztgate setup 이 썼다. domain 에 적은 이름(과 그 아래 이름)만 server 로 묻는다 (README 의 \"내부 DNS\")."]
     lines += ["server " + x for x in values["dns.server"].split(",")]
     lines += ["domain " + x for x in values["dns.domain"].split(",")]
+    if values.get("dns.fulltunnel") == "all":
+        lines += ["fulltunnel all"]
     return lines
 
 
@@ -427,6 +444,7 @@ def parse_args():
     ap.add_argument("--tunnel6")
     ap.add_argument("--dns-server")
     ap.add_argument("--dns-domain")
+    ap.add_argument("--dns-fulltunnel")
     ap.add_argument("--session-lifetime")
     ap.add_argument("--enroll", metavar="이름", help="첫 기기의 등록 코드와 초대 링크를 만든다 (이름은 영문, 숫자, _ . -, 예: first-pc)")
     ap.add_argument("--no-firewall", action="store_true")
@@ -458,6 +476,8 @@ def desired_values(a, current, interactive, hint6=None):
         want["TUN6_PREFIX"] = current["TUN6_PREFIX"] or hint6 or random_ula()
     if (want["dns.server"] is None) != (want["dns.domain"] is None):
         raise Bad("내부 DNS 는 서버와 도메인을 함께 적습니다. 도메인이 없으면 서버가 기기에 내려 주지 않습니다")
+    if want["dns.fulltunnel"] == "all" and want["dns.server"] is None:
+        raise Bad("--dns-fulltunnel all 은 내부 DNS 서버가 있어야 합니다 (--dns-server)")
     return want
 
 
@@ -522,7 +542,8 @@ def main():
     changes = {k: want[k] for k in env_keys if want[k] != file_env.get(k)}
     # 파일에 없던 키를 None 으로 둔 것은 바뀐 것이 아니다. 꼭 있어야 하는 키는 기본값으로라도 적는다.
     changes = {k: v for k, v in changes.items() if v is not None or k in file_env}
-    dns_changed = (want["dns.server"], want["dns.domain"]) != (current["dns.server"], current["dns.domain"])
+    dns_keys = ("dns.server", "dns.domain", "dns.fulltunnel")
+    dns_changed = any(want[k] != current[k] for k in dns_keys)
     # 서버는 dns.conf 가 있을 때만 -d 로 받으므로 파일이 생기거나 없어질 때만 다시 띄운다. 주석뿐인 파일은
     # 서버에게도 DNS 를 끈 것이라, 끄라는 값과 같으면 지우지 않는다.
     dns_toggled = dns_changed and (want["dns.server"] is None) != (dns_lines is None)
@@ -537,7 +558,8 @@ def main():
             done.append("dns.conf: 지움 (내부 DNS 끔)")
         else:
             write_atomic(DNS_FILE, dns_text(want))
-            done.append("dns.conf: server %s, domain %s" % (want["dns.server"], want["dns.domain"]))
+            done.append("dns.conf: server %s, domain %s%s" % (want["dns.server"], want["dns.domain"],
+                                                              ", 전체 터널은 모든 이름" if want["dns.fulltunnel"] else ""))
     for line in done:
         print("고침  " + line)
     if not done:
