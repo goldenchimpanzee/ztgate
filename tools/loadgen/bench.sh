@@ -11,6 +11,8 @@
 #                    file = -v 로 패킷마다 한 줄을 파일에, null = -v 로 찍되 /dev/null 로
 #   PERF=1           perf 가 있으면 56B 최대 속도 구간을 perf record 로 한 번 더 잰다
 #   PORT=19100
+#   FAMILY=4         6 이면 서버를 -6 으로 띄우고 터널 안 IPv6(ICMPv6 echo, 서버 tun 의 ::1)로 잰다.
+#                    IPv6 머리가 20바이트 더 길어 1372 는 1352 로 줄여 보낸다. 서버의 IPv6 주소는 10.0.0.1 에서 만든 ::a00:1 이다
 #
 # TUN 을 만들고 10.0.0.1/24 를 붙이므로 root 로 돌린다. 다른 vpn_server 가 그 주소를
 # 쓰고 있으면 돌릴 수 없다. 측정 동안 net.core.[rw]mem_max 를 4MB 로 올렸다가 되돌린다.
@@ -34,6 +36,15 @@ SIZES=${SIZES:-"56 512 1372"}
 LOGS=${LOGS:-"quiet file null"}
 PERF=${PERF:-0}
 PORT=${PORT:-19100}
+FAMILY=${FAMILY:-4}
+P6=fd5a:7467:6174::
+if [ "$FAMILY" = 6 ]; then
+	SRV6=(-6 "${P6}/64")
+	DST=(-d "${P6}a00:1")
+else
+	SRV6=()
+	DST=()
+fi
 
 # 부하 생성기 전용 기기. 측정용이라 키를 공개해도 된다.
 DEV_ID=b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0
@@ -83,7 +94,7 @@ start_server() {
 	if [ "$1" = quiet ]; then opts=(); fi
 
 	before=$(ip -o link show type tun | awk -F': ' '{print $2}')
-	"${PIN_SERVER[@]}" "$SERVER" "${opts[@]}" "$PORT" "$DEVFILE" > "$dest" 2>&1 &
+	"${PIN_SERVER[@]}" "$SERVER" "${opts[@]}" "${SRV6[@]}" "$PORT" "$DEVFILE" > "$dest" 2>&1 &
 	SRV_PID=$!
 
 	for i in $(seq 50); do
@@ -93,6 +104,7 @@ start_server() {
 	done
 	[ -n "$dev" ] || die "server did not create a tun device"
 	ip addr add 10.0.0.1/24 dev "$dev"
+	[ "$FAMILY" = 6 ] && ip -6 addr add "${P6}a00:1/64" dev "$dev" nodad
 	ip link set "$dev" mtu 1400 up
 	sleep 0.3
 }
@@ -132,7 +144,8 @@ for log in $LOGS; do
 	for size in $SIZES; do
 		t0=$(cpu_ticks)
 		s0=$(date +%s%N)
-		run_loadgen -s "$size" -t "$DUR"
+		[ "$FAMILY" = 6 ] && [ "$size" -gt 1352 ] && size=1352
+		run_loadgen "${DST[@]}" -s "$size" -t "$DUR"
 		t1=$(cpu_ticks)
 		s1=$(date +%s%N)
 		# 서버는 스레드 하나라 100% 가 한 코어를 다 쓴 것이다. 구간은 loadgen 이 도는 동안
@@ -147,7 +160,7 @@ for log in $LOGS; do
 	if [ "$PERF" = 1 ] && [ "$log" = file ] && command -v perf >/dev/null; then
 		perf record -g -o "$OUT/perf.data" -p "$SRV_PID" -- sleep "$DUR" > /dev/null 2>&1 &
 		perf_pid=$!
-		run_loadgen -s 56 -t "$DUR"
+		run_loadgen "${DST[@]}" -s 56 -t "$DUR"
 		wait "$perf_pid"
 		# perf.txt 는 함수별 비율만, perf-callgraph.txt 는 호출 경로까지.
 		perf report -i "$OUT/perf.data" --stdio --no-children -g none --percent-limit 1 \
@@ -163,7 +176,11 @@ done
 {
 	echo
 	echo "- CPU: $(lscpu | sed -n 's/^Model name: *//p'), $(nproc) cores, kernel $(uname -r)"
-	echo "- ${DUR}s per row, loopback, one session, inner ICMP echo to 10.0.0.1 (server's tun)"
+	if [ "$FAMILY" = 6 ]; then
+		echo "- ${DUR}s per row, loopback, one session, inner ICMPv6 echo to ${P6}a00:1 (server's tun address, from 10.0.0.1, -6)"
+	else
+		echo "- ${DUR}s per row, loopback, one session, inner ICMP echo to 10.0.0.1 (server's tun)"
+	fi
 	if [ ${#PIN_SERVER[@]} -gt 0 ]; then
 		echo "- server pinned to CPU 0, loadgen to CPU 1-2"
 	else

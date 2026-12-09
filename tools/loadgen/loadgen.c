@@ -7,6 +7,9 @@
  *
  *   loadgen [-s 페이로드] [-t 초] [-r pps] [-d 목적지] <server> <port> <id> <key>
  *
+ * -d 에 IPv6 주소(예: 서버 tun 의 fd5a:7467:6174::a00:1 — 서버의 IPv4 터널 주소에서 만든다)를 주면 IPv6 | ICMPv6 echo 를 싣는다. 출발지는 서버가
+ * 준 IPv6 터널 주소라 서버를 -6 으로 띄워야 한다 (ADR 0018).
+ *
  * 실제 클라이언트가 아니라 TUN 을 만들지 않는다. UDP 소켓 하나로 와이어 포맷만
  * 흉내 내므로 root 가 필요 없고, 클라이언트 쪽 tun / 커널 비용이 측정에 섞이지 않는다.
  * 핸드셰이크와 패킷 암호(AES-256-GCM)는 Linux 클라이언트와 같은 client/src/session.c 를
@@ -36,6 +39,10 @@
 #define STAMP_LEN	8		/* 페이로드 앞 8B 에 보낸 시각(ns)을 싣는다 */
 #define MIN_PAYLOAD	STAMP_LEN
 #define MAX_PAYLOAD	(TUN_MTU - IP_MIN_HDR - ICMP_HDR_LEN)	/* 서버의 -m 기본값 기준 */
+#define IP6_HDR_LEN	40
+#define MAX_PAYLOAD6	(TUN_MTU - IP6_HDR_LEN - ICMP_HDR_LEN)
+#define ICMP6_ECHO_REQ	128
+#define ICMP6_ECHO_REPLY 129
 
 /* 지연 히스토그램. 10ms 까지는 1us 단위, 그 위로는 10s 까지 1ms 단위로 센다.
  * 수신 스레드 하나만 쓰고 측정이 끝난 뒤에 읽으므로 잠금이 필요 없다. */
@@ -48,6 +55,8 @@ typedef struct opts {
 	uint8_t dev_id[DEVICE_ID_LEN];
 	uint8_t key[AUTH_KEY_LEN];
 	struct in_addr dst;
+	int v6;				/* -d 가 IPv6 다 */
+	uint8_t dst6[16];
 	int payload;
 	int seconds;
 	uint64_t rate;			/* 0 이면 가능한 한 빨리 */
@@ -60,6 +69,8 @@ static atomic_int tx_stop, rx_stop;
 
 static uint64_t hist[HIST_LEN];
 static struct in_addr tun_ip;		/* 서버가 정해 준 이 기기의 터널 주소 */
+static uint8_t tun_ip6[16];		/* 그 IPv6 주소 (-6 인 서버) */
+static uint32_t pseudo6;		/* ICMPv6 체크섬의 의사 머리 합 (접지 않은 것) */
 static uint16_t icmp_id;
 
 /* 송신 스레드는 tx 쪽(tx, tx_counter)만, 수신 스레드는 rx 쪽(rx, rx_max, rx_seen)만
@@ -108,6 +119,49 @@ static uint16_t checksum(const uint8_t *p, size_t len)
 	return (uint16_t)~sum;
 }
 
+/* p 의 16비트 단어를 sum 에 더한다. 접지 않는다. */
+static uint32_t sum16(uint32_t sum, const uint8_t *p, size_t len)
+{
+	size_t i;
+
+	for (i = 0; i + 1 < len; i += 2) {
+		sum += (uint32_t)(p[i] << 8 | p[i + 1]);
+	}
+	if (len & 1) {
+		sum += (uint32_t)(p[len - 1] << 8);
+	}
+	return sum;
+}
+
+/* IPv6 | ICMPv6 echo 판. 의사 머리(출발지, 목적지, 길이, 다음 머리 58)의 합은 패킷마다 같아 한 번만 낸다. */
+static size_t build_template6(uint8_t *ip, const opts_t *o)
+{
+	uint8_t *icmp = ip + IP6_HDR_LEN;
+	uint16_t plen = (uint16_t)(ICMP_HDR_LEN + o->payload);
+	uint8_t tail[8] = { 0, 0, (uint8_t)(plen >> 8), (uint8_t)plen, 0, 0, 0, 58 };
+	int i;
+
+	memset(ip, 0, IP6_HDR_LEN);
+	ip[0] = 0x60;
+	ip[4] = (uint8_t)(plen >> 8);
+	ip[5] = (uint8_t)plen;
+	ip[6] = 58;			/* ICMPv6 */
+	ip[7] = 64;			/* hop limit */
+	memcpy(ip + 8, tun_ip6, 16);	/* 서버는 출발지가 이 세션의 IPv6 주소가 아니면 버린다 */
+	memcpy(ip + 24, o->dst6, 16);
+	pseudo6 = sum16(sum16(0, ip + 8, 32), tail, sizeof(tail));
+
+	memset(icmp, 0, ICMP_HDR_LEN);
+	icmp[0] = ICMP6_ECHO_REQ;
+	icmp[4] = (uint8_t)(icmp_id >> 8);
+	icmp[5] = (uint8_t)icmp_id;
+	for (i = STAMP_LEN; i < o->payload; i++) {
+		icmp[ICMP_HDR_LEN + i] = (uint8_t)i;
+	}
+
+	return IP6_HDR_LEN + plen;
+}
+
 /* ---- 송신 ----------------------------------------------------------------- */
 
 /* 평문 IP 패킷(IPv4 | ICMP echo | stamp | 채움)을 한 번만 만든다. 패킷마다 바뀌는
@@ -146,7 +200,7 @@ static size_t build_template(uint8_t *ip, const opts_t *o)
 
 static void stamp(uint8_t *ip, const opts_t *o, uint64_t seq)
 {
-	uint8_t *icmp = ip + IP_MIN_HDR;
+	uint8_t *icmp = ip + (o->v6 ? IP6_HDR_LEN : IP_MIN_HDR);
 	uint64_t t = now_ns();
 	uint16_t sum;
 
@@ -156,7 +210,17 @@ static void stamp(uint8_t *ip, const opts_t *o, uint64_t seq)
 	/* 시각은 우리만 읽으므로 호스트 바이트 순서 그대로 둔다. 커널은 echo 의
 	 * 페이로드를 그대로 돌려준다. */
 	memcpy(icmp + ICMP_HDR_LEN, &t, STAMP_LEN);
-	sum = checksum(icmp, (size_t)ICMP_HDR_LEN + (size_t)o->payload);
+	if (o->v6) {
+		uint32_t s = sum16(pseudo6, icmp, (size_t)ICMP_HDR_LEN + (size_t)o->payload);
+
+		while (s >> 16) {
+			s = (s & 0xffff) + (s >> 16);
+		}
+		sum = (uint16_t)~s;
+	}
+	else {
+		sum = checksum(icmp, (size_t)ICMP_HDR_LEN + (size_t)o->payload);
+	}
 	icmp[2] = (uint8_t)(sum >> 8);
 	icmp[3] = (uint8_t)sum;
 }
@@ -172,7 +236,7 @@ static void *tx_main(void *arg)
 	const opts_t *o = w->o;
 	uint8_t plain[TUN_MTU];
 	uint8_t buf[BUF_SIZE];
-	size_t len = build_template(plain, o);
+	size_t len = o->v6 ? build_template6(plain, o) : build_template(plain, o);
 	uint64_t seq = 0, start = now_ns(), due;
 	struct timespec nap = { 0, 20000 };
 
@@ -266,8 +330,15 @@ static void *rx_main(void *arg)
 		}
 
 		ip = buf + PKT_HDR_LEN;
-		icmp = ip + IP_IHL(ip);
-		if (ip[IP_PROTO_OFF] != 1 || icmp + ICMP_HDR_LEN + STAMP_LEN > ip + len ||
+		if (ip[0] >> 4 == 6) {
+			icmp = ip + IP6_HDR_LEN;
+			if (ip[6] != 58 || icmp + ICMP_HDR_LEN + STAMP_LEN > ip + len || icmp[0] != ICMP6_ECHO_REPLY ||
+					(uint16_t)(icmp[4] << 8 | icmp[5]) != icmp_id) {
+				atomic_fetch_add_explicit(&rx_other, 1, memory_order_relaxed);
+				continue;
+			}
+		}
+		else if (icmp = ip + IP_IHL(ip), ip[IP_PROTO_OFF] != 1 || icmp + ICMP_HDR_LEN + STAMP_LEN > ip + len ||
 				icmp[0] != ICMP_ECHO_REPLY ||
 				(uint16_t)(icmp[4] << 8 | icmp[5]) != icmp_id) {
 			atomic_fetch_add_explicit(&rx_other, 1, memory_order_relaxed);
@@ -290,12 +361,13 @@ static void usage(const char *prog)
 	fprintf(stderr,
 		"usage: %s [-s payload] [-t seconds] [-r pps] [-d dst-ip]\n"
 		"          <server-ip> <port> <device-id-hex> <key-hex>\n"
-		"  -s  ICMP payload bytes, %d..%d (default 56)\n"
+		"  -s  ICMP payload bytes, %d..%d (default 56, %d at most with an IPv6 -d)\n"
 		"  -t  seconds to send (default 10)\n"
 		"  -r  packets per second, 0 = as fast as possible (default 0)\n"
-		"  -d  inner destination (default 10.0.0.1, the server's tunnel address)\n"
+		"  -d  inner destination (default 10.0.0.1, the server's tunnel address). An IPv6\n"
+		"      address sends ICMPv6 from the device's IPv6 tunnel address (server with -6)\n"
 		"The tunnel address is the one the server hands out in RES_HANDSHAKE.\n",
-		prog, MIN_PAYLOAD, MAX_PAYLOAD);
+		prog, MIN_PAYLOAD, MAX_PAYLOAD, MAX_PAYLOAD6);
 }
 
 int main(int argc, char *argv[])
@@ -325,14 +397,18 @@ int main(int argc, char *argv[])
 			case 't': o.seconds = atoi(optarg); break;
 			case 'r': o.rate = strtoull(optarg, NULL, 10); break;
 			case 'd':
+				o.v6 = 0;
 				if (inet_pton(AF_INET, optarg, &o.dst) != 1) {
-					usage(argv[0]); return 1;
+					if (inet_pton(AF_INET6, optarg, o.dst6) != 1) {
+						usage(argv[0]); return 1;
+					}
+					o.v6 = 1;
 				}
 				break;
 			default: usage(argv[0]); return 1;
 		}
 	}
-	if (argc - optind != 4 || o.payload < MIN_PAYLOAD || o.payload > MAX_PAYLOAD ||
+	if (argc - optind != 4 || o.payload < MIN_PAYLOAD || o.payload > (o.v6 ? MAX_PAYLOAD6 : MAX_PAYLOAD) ||
 			o.seconds <= 0) {
 		usage(argv[0]);
 		return 1;
@@ -370,6 +446,13 @@ int main(int argc, char *argv[])
 		return 1;
 	}
 	tun_ip.s_addr = sess.cfg.tun_ip;
+	if (o.v6) {
+		if (sess.cfg.prefix6_len == 0) {
+			fprintf(stderr, "the server gave this device no IPv6 address (run it with -6)\n");
+			return 1;
+		}
+		memcpy(tun_ip6, sess.cfg.tun_ip6, 16);
+	}
 	if (o.rate) {
 		printf("session idx %08x, tunnel %s, payload %d B, %d s, target %" PRIu64 " pps\n",
 				sess.idx, inet_ntoa(tun_ip), o.payload, o.seconds, o.rate);
