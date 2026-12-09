@@ -85,6 +85,7 @@ make client && packaging/build.sh connector-deb   # 커넥터 패키지. rpm 은
    | `--forward-out` | 터널에서 서버 뒤의 사내망으로 내보낼 인터페이스 |
    | `--tunnel6` | 터널 안 IPv6. `on` 이면 설치할 때 이 서버용으로 만들어 둔 ULA 대역을 켭니다. 대역(`fd12:3456:789a::/64`)을 직접 적거나 `none` 으로 끌 수도 있습니다 |
    | `--dns-server`, `--dns-domain` | 내부 DNS 서버(IPv4, IPv6 각각 둘까지. IPv6 서버는 `--tunnel6` 을 켰을 때만 기기에 내려감)와 그 서버에 물을 도메인 |
+   | `--dns-fulltunnel all\|split` | 모든 트래픽을 터널로 보내는 기기(ACL 의 `fulltunnel`)가 도메인 밖의 이름도 내부 DNS 에 묻게 한다 (`all`). 기본은 `split`(적은 도메인만) |
 
 3. 서버 키를 바로 백업합니다 ([설정 백업하기](#설정-백업하기)). 서버 키를 잃으면 모든 기기가 다시 등록해야 합니다.
 
