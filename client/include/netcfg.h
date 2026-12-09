@@ -43,6 +43,8 @@ typedef struct netcfg {
 	int n_pins;
 	/* 전체 터널 중 터널 밖으로 나가는 IPv6 를 막는 nft 표(ztgate_fulltunnel6)를 걸었는가. */
 	int v6_blocked;
+	/* IPv6 전체 터널: 서버가 ::/0 을 주어 ::/1 과 8000::/1 을 tun 에 걸었다. */
+	int full6;
 } netcfg_t;
 
 /* 서버가 준 설정을 그대로 쓸 수 있는가. 서버는 인증된 상대지만, 받은 값을 커널에 넣기

@@ -30,6 +30,8 @@
 #  10. DPoP -> 기기 키에 묶인 토큰은 그 키(-D) 없이 보내면 거절되고, ztgate_login --dpop-key 로 받아
 #      같은 키로 보내면 받아들여진다.
 #  11. IPv6 -> veth 양쪽에 IPv6 주소를 붙이고, 서버의 IPv6 주소로 붙어 터널(IPv4)이 그대로 된다.
+#  13. 터널 안 IPv6 -> 서버를 -6 으로 다시 띄우면 클라이언트의 tun 에 IPv6 주소와 경로(전체 터널의
+#      ::/1, 8000::/1 포함)가 붙고, ping6 이 터널로 오가며, ACL 이 막은 IPv6 에는 '관리상 금지'가 온다.
 #
 # 사용자 네임스페이스 안에서는 nft 규칙셋이 그 네임스페이스의 것이라 방화벽 포스처를
 # 마음대로 켜고 끌 수 있다. 실제 장비에서는 그 장비의 nftables / firewalld 를 읽는다.
@@ -563,6 +565,47 @@ check "prefix: its NAT rule follows the new tunnel network" \
 kill "$CON_PID"; wait "$CON_PID" 2>/dev/null; CON_PID=
 check "prefix: ip_forward goes back to 0 after the rules were applied twice" \
 	test "$(in_con cat /proc/sys/net/ipv4/ip_forward)" = 0
+
+echo "== 13. ipv6 inside the tunnel"
+# 서버를 -6 으로 다시 띄운다 (ADR 0018). 클라이언트는 터널 설정의 IPv6 부분에서 주소와 경로를 받아 tun 에 건다.
+# 기기의 IPv6 주소는 접두어 뒤에 IPv4 터널 주소를 붙인 것이다.
+P6=fd5a:7467:6174::
+NET6=fd00:e2e:77::/64
+cat > "$WORK/acl6.conf" <<EOF
+10.0.0.0/24   $SRV_TUN   icmp  any  allow
+${P6}/64      ${P6}1     icmp  any  allow
+${P6}/64      $NET6      icmp  any  allow
+any           any        any   any  deny
+${P6}/64      any        any   any  allow  fulltunnel
+EOF
+chmod 600 "$WORK/acl6.conf"
+kill "$SRV_PID"; wait "$SRV_PID" 2>/dev/null
+before=$(ip -o link show type tun | awk -F': ' '{print $2}')
+stdbuf -oL "$SERVER" -v -k "$WORK/server.key" -6 "${P6}/64" "$PORT" "$DEVICES" "$WORK/acl6.conf" >> "$SLOG" 2>&1 &
+SRV_PID=$!
+wait_for 5 sh -c "ip -o link show type tun | awk -F': ' '{print \$2}' | grep -vxF '$before' | grep -q ." \
+	|| { echo "server did not start with -6"; tail "$SLOG"; exit 1; }
+SRV_IF=$(ip -o link show type tun | awk -F': ' '{print $2}' | grep -vxF "$before" | head -n 1)
+ip addr add "$SRV_TUN/24" dev "$SRV_IF"
+ip -6 addr add "${P6}1/64" dev "$SRV_IF" nodad
+ip link set "$SRV_IF" mtu 1400 up
+CLI6=$(python3 -c 'import ipaddress, sys; print(ipaddress.IPv6Address(int(ipaddress.IPv6Address(sys.argv[1])) | int(ipaddress.IPv4Address(sys.argv[2]))))' "$P6" "$CLI_TUN")
+nsenter -t "$NS_PID" -n --preserve-credentials "$CLIENT" -k "$IDENT" -i "$CLI_IF" \
+	run "$SRV_VETH" "$PORT" > "$WORK/client-tun6.log" 2>&1 &
+CLI_PID=$!
+check "tun6: connected" wait_for 10 log_has "$WORK/client-tun6.log" "] connected"
+check "tun6: the tun has the IPv6 address made from the IPv4 one ($CLI6)" \
+	sh -c "nsenter -t $NS_PID -n --preserve-credentials ip -o -6 addr show $CLI_IF | grep -q '$CLI6/64'"
+check "tun6: route from the IPv6 allow rule ($NET6)" \
+	sh -c "nsenter -t $NS_PID -n --preserve-credentials ip -6 route show $NET6 | grep -q $CLI_IF"
+check "tun6: ping6 the server's tunnel address" in_cli ping -6 -c 1 -W 2 "${P6}1"
+check "tun6: a denied IPv6 address answers 'administratively prohibited'" \
+	sh -c "nsenter -t $NS_PID -n --preserve-credentials ping -6 -c 1 -W 2 ${P6}99 2>&1 | grep -qi 'prohibited'"
+check "tun6: IPv4 still goes through" ping_ok "$SRV_TUN"
+check "tun6: an IPv6 fulltunnel rule puts ::/1 and 8000::/1 on the tun" \
+	sh -c "nsenter -t $NS_PID -n --preserve-credentials ip -6 route show ::/1 | grep -q $CLI_IF && \
+nsenter -t $NS_PID -n --preserve-credentials ip -6 route show 8000::/1 | grep -q $CLI_IF"
+kill "$CLI_PID"; wait "$CLI_PID" 2>/dev/null; CLI_PID=
 
 echo
 if [ "$failed" -eq 0 ]; then

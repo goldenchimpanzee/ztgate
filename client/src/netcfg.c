@@ -13,9 +13,17 @@
 
 /* 주소, MTU, 경로는 ioctl 로 넣는다 (ifconfig / route 가 쓰던 방식).
  *
- * 요즘 도구(ip)는 rtnetlink 를 쓰고 그쪽이 IPv6, 여러 주소, 경로 속성까지 다룬다. 여기서
- * 넣는 것은 IPv4 주소 하나와 게이트웨이 없는 경로 몇 개라 ioctl 로 충분하고, 메시지를
- * 직접 짜는 netlink 보다 읽기 쉽다. IPv6 를 터널에 싣게 되면 netlink 로 바꿔야 한다. */
+ * 요즘 도구(ip)는 rtnetlink 를 쓰고 그쪽이 여러 주소, 경로 속성까지 다룬다. 여기서 넣는 것은
+ * 주소족마다 주소 하나와 게이트웨이 없는 경로 몇 개라 ioctl 로 충분하고, 메시지를 직접 짜는
+ * netlink 보다 읽기 쉽다. IPv6 도 AF_INET6 소켓의 같은 ioctl(SIOCSIFADDR 에 in6_ifreq,
+ * SIOCADDRT 에 in6_rtmsg)로 넣는다. */
+
+/* linux/ipv6.h 의 것과 같다. 그 머리 파일은 netinet/in.h 와 겹치는 정의가 있어 여기에 적는다. */
+struct netcfg_in6_ifreq {
+	struct in6_addr ifr6_addr;
+	uint32_t ifr6_prefixlen;
+	int ifr6_ifindex;
+};
 
 static uint32_t prefix_mask(uint8_t prefix_len)
 {
@@ -96,6 +104,174 @@ static int tun_route(int sock, const netcfg_t *n, uint32_t addr, uint8_t prefix_
 
 	printf("[cfg] route %c %s/%u\n", add ? '+' : '-', ip4(addr, ib), prefix_len);
 	return 0;
+}
+
+/* ---- IPv6 (ADR 0018) ------------------------------------------------------------
+ *
+ * 서버가 -6 으로 IPv6 를 켜면 터널 설정에 IPv6 주소(/64)와 IPv6 경로가 온다. 주소 하나를 tun 에
+ * 붙이고 경로를 IPv4 와 같은 규칙으로 넣는다: 서버의 IPv6 주소를 덮는 경로는 넣지 않고, ::/0 은
+ * ::/1 과 8000::/1 로 건다. IPv6 로 적은 서버가 있으면 ::/0 은 쓰지 않는다 — 그 서버로 가는 길을
+ * 고정하는 일(IPv4 의 /32)을 IPv6 에는 하지 않으므로 서버로 가는 UDP 가 터널로 들어간다. 그때도
+ * 전체 터널 동안의 nft 표(ztgate_fulltunnel6)가 터널 밖 IPv6 를 막는다.
+ *
+ * IPv6 가 꺼진 장비(disable_ipv6, ipv6.disable=1)에서는 넣지 못한다. 그것은 IPv4 터널을 내릴 이유가
+ * 아니어서 로그만 남긴다. tun 은 IFF_NOARP 라 커널이 중복 주소 검사(DAD)를 하지 않고 바로 쓴다. */
+
+static int prefix6_covers(const uint8_t net[16], uint8_t bits, const uint8_t a[16])
+{
+	int full = bits / 8, rest = bits % 8;
+
+	if (memcmp(net, a, (size_t)full) != 0) {
+		return 0;
+	}
+	return rest == 0 || ((net[full] ^ a[full]) & (uint8_t)(0xFF << (8 - rest))) == 0;
+}
+
+static const char *ip6(const uint8_t a[16], char dst[INET6_ADDRSTRLEN])
+{
+	return inet_ntop(AF_INET6, a, dst, INET6_ADDRSTRLEN);
+}
+
+static int addr6_ctl(int sock6, const netcfg_t *n, const uint8_t a[16], uint8_t prefix_len, unsigned long req)
+{
+	char ib[INET6_ADDRSTRLEN];
+	struct netcfg_in6_ifreq r;
+	int add = req == SIOCSIFADDR;
+
+	memset(&r, 0, sizeof(r));
+	memcpy(&r.ifr6_addr, a, 16);
+	r.ifr6_prefixlen = prefix_len;
+	r.ifr6_ifindex = (int)if_nametoindex(n->ifname);
+	if (r.ifr6_ifindex == 0 || (ioctl(sock6, req, &r) < 0 && !(add && errno == EEXIST))) {
+		fprintf(stderr, "[cfg] ipv6 address %c %s/%u failed: %s\n", add ? '+' : '-',
+				ip6(a, ib), prefix_len, strerror(errno));
+		return -1;
+	}
+	if (add) {
+		printf("[cfg] ipv6 address %s/%u\n", ip6(a, ib), prefix_len);
+	}
+	return 0;
+}
+
+static int tun_route6(int sock6, const netcfg_t *n, const uint8_t addr[16], uint8_t prefix_len, unsigned long req)
+{
+	char ib[INET6_ADDRSTRLEN];
+	struct in6_rtmsg rt;
+	int add = req == SIOCADDRT;
+
+	memset(&rt, 0, sizeof(rt));
+	memcpy(&rt.rtmsg_dst, addr, 16);
+	rt.rtmsg_dst_len = prefix_len;
+	rt.rtmsg_metric = 1;
+	rt.rtmsg_flags = RTF_UP;
+	rt.rtmsg_ifindex = (int)if_nametoindex(n->ifname);
+
+	if (rt.rtmsg_ifindex == 0 || (ioctl(sock6, req, &rt) < 0 && !(add && errno == EEXIST))) {
+		fprintf(stderr, "[cfg] route %c %s/%u failed: %s\n", add ? '+' : '-',
+				ip6(addr, ib), prefix_len, strerror(errno));
+		return -1;
+	}
+
+	printf("[cfg] route %c %s/%u\n", add ? '+' : '-', ip6(addr, ib), prefix_len);
+	return 0;
+}
+
+static int route6_in(const net_config_t *c, const net_route6_t *r)
+{
+	int i;
+
+	for (i = 0; i < c->n_routes6; i++) {
+		if (memcmp(c->routes6[i].addr, r->addr, 16) == 0 && c->routes6[i].prefix_len == r->prefix_len) {
+			return 1;
+		}
+	}
+	return 0;
+}
+
+static void route6_ctl(int sock6, netcfg_t *n, const net_route6_t *r, unsigned long req)
+{
+	static const uint8_t lo_half[16] = { 0 };
+	static const uint8_t hi_half[16] = { 0x80 };
+	char ib[INET6_ADDRSTRLEN];
+	int add = req == SIOCADDRT;
+	int i;
+
+	if (r->prefix_len == 0) {
+		if (add && !n->full6) {
+			if (n->n_servers6 > 0) {
+				printf("[cfg] ipv6 full tunnel not used: an IPv6 server address would go into the tunnel\n");
+				return;
+			}
+			if (tun_route6(sock6, n, lo_half, 1, SIOCADDRT) < 0) {
+				return;
+			}
+			if (tun_route6(sock6, n, hi_half, 1, SIOCADDRT) < 0) {
+				tun_route6(sock6, n, lo_half, 1, SIOCDELRT);
+				return;
+			}
+			n->full6 = 1;
+			printf("[cfg] ipv6 full tunnel on\n");
+		}
+		else if (!add && n->full6) {
+			tun_route6(sock6, n, lo_half, 1, SIOCDELRT);
+			tun_route6(sock6, n, hi_half, 1, SIOCDELRT);
+			n->full6 = 0;
+			printf("[cfg] ipv6 full tunnel off\n");
+		}
+		return;
+	}
+	for (i = 0; i < n->n_servers6; i++) {
+		if (prefix6_covers(r->addr, r->prefix_len, n->servers6[i].s6_addr)) {
+			if (add) {
+				printf("[cfg] route %s/%u ignored (it covers the server address)\n",
+						ip6(r->addr, ib), r->prefix_len);
+			}
+			return;
+		}
+	}
+
+	tun_route6(sock6, n, r->addr, r->prefix_len, req);
+}
+
+/* 지금 넣어 둔 IPv6(cur, 처음이면 없음)를 want 에 맞춘다. */
+static void apply6(netcfg_t *n, const net_config_t *cur, const net_config_t *want)
+{
+	int had = n->has_applied && cur->prefix6_len != 0;
+	int addr_changed = !had || want->prefix6_len == 0 || cur->prefix6_len != want->prefix6_len ||
+		memcmp(cur->tun_ip6, want->tun_ip6, 16) != 0;
+	int sock6, i;
+
+	if (!had && want->prefix6_len == 0) {
+		return;
+	}
+	sock6 = socket(AF_INET6, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+	if (sock6 < 0) {
+		fprintf(stderr, "[cfg] ipv6 not applied: %s (IPv6 is off on this machine?)\n", strerror(errno));
+		return;
+	}
+
+	if (had) {
+		for (i = 0; i < cur->n_routes6; i++) {
+			if (!route6_in(want, &cur->routes6[i])) {
+				route6_ctl(sock6, n, &cur->routes6[i], SIOCDELRT);
+			}
+		}
+		if (addr_changed) {
+			addr6_ctl(sock6, n, cur->tun_ip6, cur->prefix6_len, SIOCDIFADDR);
+		}
+	}
+	if (want->prefix6_len != 0) {
+		if (addr_changed && addr6_ctl(sock6, n, want->tun_ip6, want->prefix6_len, SIOCSIFADDR) < 0) {
+			close(sock6);
+			return;
+		}
+		for (i = 0; i < want->n_routes6; i++) {
+			if (!had || !route6_in(cur, &want->routes6[i])) {
+				route6_ctl(sock6, n, &want->routes6[i], SIOCADDRT);
+			}
+		}
+	}
+	close(sock6);
 }
 
 /* ---- 전체 터널 -----------------------------------------------------------------
@@ -496,6 +672,8 @@ int netcfg_apply(netcfg_t *n, const net_config_t *want)
 			route_ctl(sock, n, &want->routes[i], SIOCADDRT);
 		}
 	}
+
+	apply6(n, cur, want);
 
 	if (!n->has_applied ? want->n_domains > 0 : !net_dns_equal(cur, want)) {
 		dns_apply(n, want);

@@ -393,6 +393,17 @@ static void login_response(client_t *c, const uint8_t *body, int n)
 	c->user_expires = (int64_t)expires;
 }
 
+/* 터널로 보낼 IPv6 인가. 서버가 IPv6 를 내주었고, 출발지가 그 주소이며, 목적지가 멀티캐스트
+ * (ff00::/8 — 커널이 tun 에 내보내는 라우터 요청, MLD)나 링크 로컬(fe80::/10)이 아니어야 한다.
+ * 서버도 출발지를 보지만(위조 검사), 그 앞에서 거른다. */
+static int deliverable6(const client_t *c, const uint8_t *ip)
+{
+	const net_config_t *a = &c->net.applied;
+
+	return a->prefix6_len != 0 && ip[24] != 0xff && !(ip[24] == 0xfe && (ip[25] & 0xc0) == 0x80) &&
+		memcmp(ip + 8, a->tun_ip6, 16) == 0;
+}
+
 /* TUN -> UDP */
 static int pump_tun(client_t *c, int32_t tun_fd, uint8_t *packet, size_t cap)
 {
@@ -407,7 +418,12 @@ static int pump_tun(client_t *c, int32_t tun_fd, uint8_t *packet, size_t cap)
 		return -1;
 	}
 
-	if (n < IP_MIN_HDR || IP_VERSION(ip) != 4 || !deliverable_dst(c, ip)) {
+	if (n >= 40 && IP_VERSION(ip) == 6) {
+		if (!deliverable6(c, ip)) {
+			return 0;
+		}
+	}
+	else if (n < IP_MIN_HDR || IP_VERSION(ip) != 4 || !deliverable_dst(c, ip)) {
 		return 0;
 	}
 
@@ -566,8 +582,8 @@ static int pump_udp(client_t *c, int32_t tun_fd, uint8_t *packet, size_t cap)
 			return 0;
 	}
 
-	if (n < IP_MIN_HDR || IP_VERSION(ip) != 4) {
-		printf("[drop] udp: not IPv4 (%d bytes)\n", n);
+	if (!(n >= IP_MIN_HDR && IP_VERSION(ip) == 4) && !(n >= 40 && IP_VERSION(ip) == 6)) {
+		printf("[drop] udp: not IPv4 / IPv6 (%d bytes)\n", n);
 		return 0;
 	}
 
