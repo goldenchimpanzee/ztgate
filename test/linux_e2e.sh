@@ -104,7 +104,7 @@ cleanup() {
 		fi
 	fi
 	if [ -n "${E2E_LOGS:-}" ]; then
-		mkdir -p "$E2E_LOGS" && cp "$SLOG" "$CLOG" "$E2E_LOGS"/
+		mkdir -p "$E2E_LOGS" && cp "$SLOG" "$CLOG" "$WORK"/*.log "$E2E_LOGS"/ 2>/dev/null
 	fi
 	rm -rf "$WORK"
 }
