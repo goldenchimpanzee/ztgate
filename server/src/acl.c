@@ -59,44 +59,41 @@ static int parse_num(const char *s, long max, int *out)
 	return 0;
 }
 
-static int parse_cidr(const char *s, struct in_addr *addr, struct in_addr *mask)
+/* "any", "10.0.0.0/8", "10.0.0.1", "fd00:20::/48", "fd00::1". any 는 bits -1. 대역의 주소에서 prefix 밖의
+ * 비트는 지운다 (10.1.2.3/16 은 10.1.0.0/16). */
+static int parse_cidr(const char *s, ip_addr_t *net, int *bits)
 {
 	char buf[64];
 	char *slash;
-	int   bits;
+	int max, i;
 
+	memset(net, 0, sizeof(*net));
 	if (strcmp(s, "any") == 0) {
-		addr->s_addr = 0;
-		mask->s_addr = 0;
+		*bits = -1;
 		return 0;
 	}
 
 	if (strlen(s) >= sizeof(buf)) {
 		return -1;
 	}
-
 	strcpy(buf, s);
 
 	slash = strchr(buf, '/');
 	if (slash != NULL) {
 		*slash = '\0';
-		if (parse_num(slash + 1, 32, &bits) < 0) return -1;
-	} else {
-		bits = 32;
 	}
-
-	if (inet_pton(AF_INET, buf, addr) != 1) {
+	if (ip_addr_parse(buf, net) < 0) {
+		return -1;
+	}
+	max = net->family == 4 ? 32 : 128;
+	*bits = max;
+	if (slash != NULL && parse_num(slash + 1, max, bits) < 0) {
 		return -1;
 	}
 
-	if (bits == 0) {
-		mask->s_addr = 0;
+	for (i = *bits; i < max; i++) {
+		net->a[i / 8] &= (uint8_t)~(0x80 >> (i % 8));
 	}
-	else {
-		mask->s_addr = htonl(0xFFFFFFFFu << (32 - bits));
-	}
-
-	addr->s_addr &= mask->s_addr;
 
 	return 0;
 }
@@ -105,6 +102,7 @@ static int parse_proto(const char *s, unsigned char *proto)
 {
 	if      (strcmp(s, "any")  == 0) *proto = ACL_ANY_PROTO;
 	else if (strcmp(s, "icmp") == 0) *proto = 1;
+	else if (strcmp(s, "icmp6") == 0) *proto = IPPROTO_NUM_ICMPV6;
 	else if (strcmp(s, "tcp")  == 0) *proto = 6;
 	else if (strcmp(s, "udp")  == 0) *proto = 17;
 	else {
@@ -212,9 +210,9 @@ static int host_lookup(FILE *hosts, struct acl_rule *r)
 			continue;
 		}
 		while ((tok = strtok_r(NULL, " \t\r\n", &save)) != NULL) {
-			struct in_addr a;
+			ip_addr_t a;
 
-			if (inet_pton(AF_INET, tok, &a) != 1) {
+			if (ip_addr_parse(tok, &a) < 0) {
 				fprintf(stderr, "acl hosts: line %d: bad address '%s'\n", lineno, tok);
 				return -1;
 			}
@@ -222,23 +220,29 @@ static int host_lookup(FILE *hosts, struct acl_rule *r)
 				fprintf(stderr, "acl hosts: line %d: more than %d addresses\n", lineno, ACL_HOST_ADDRS);
 				return -1;
 			}
-			r->host_addr[r->n_host_addr++] = a.s_addr;
+			r->host_addr[r->n_host_addr++] = a;
 		}
 		return 0;
 	}
 	return 0;
 }
 
-static int host_match(const struct acl_rule *r, struct in_addr dst)
+static int host_match(const struct acl_rule *r, const ip_addr_t *dst)
 {
 	int k;
 
 	for (k = 0; k < r->n_host_addr; k++) {
-		if (r->host_addr[k] == dst.s_addr) {
+		if (ip_addr_equal(&r->host_addr[k], dst)) {
 			return 1;
 		}
 	}
 	return 0;
+}
+
+/* a 가 net/bits 안인가. bits -1 은 any (주소족을 가리지 않는다). */
+static int net_match(const ip_addr_t *a, const ip_addr_t *net, int bits)
+{
+	return bits < 0 || ip_prefix_match(a, net, (unsigned)bits);
 }
 
 int acl_load(const char *path, const char *hosts_path)
@@ -316,11 +320,22 @@ int acl_load(const char *path, const char *hosts_path)
 			strcpy(s_dst, "any");
 		}
 
-		if (parse_cidr(s_src, &r->src_addr, &r->src_mask) < 0 ||
-				parse_cidr(s_dst, &r->dst_addr, &r->dst_mask) < 0 ||
+		if (parse_cidr(s_src, &r->src_net, &r->src_bits) < 0 ||
+				parse_cidr(s_dst, &r->dst_net, &r->dst_bits) < 0 ||
 				parse_proto(s_proto, &r->proto) < 0 ||
 				parse_port(s_port, &r->dport_lo, &r->dport_hi) < 0) {
 			fprintf(stderr, "acl: parse error at line %d\n", lineno);
+			goto fail;
+		}
+
+		/* 한 규칙은 한 주소족이다. 10.0.0.0/24 에서 fd00:20::/48 로 가는 패킷은 없다. */
+		if (r->src_bits >= 0 && r->dst_bits >= 0 && r->src_net.family != r->dst_net.family) {
+			fprintf(stderr, "acl: line %d: src and dst are different address families (IPv4 and IPv6)\n", lineno);
+			goto fail;
+		}
+		r->family = r->src_bits >= 0 ? r->src_net.family : r->dst_bits >= 0 ? r->dst_net.family : 0;
+		if (r->proto == IPPROTO_NUM_ICMPV6 && r->family == 4) {
+			fprintf(stderr, "acl: line %d: icmp6 in an IPv4 rule (in IPv6 rules icmp is ICMPv6)\n", lineno);
 			goto fail;
 		}
 
@@ -373,7 +388,7 @@ int acl_load(const char *path, const char *hosts_path)
 			goto fail;
 		}
 
-		if (r->full_tunnel && (r->action != ACL_ALLOW || r->dst_mask.s_addr != 0 || r->host[0] != '\0')) {
+		if (r->full_tunnel && (r->action != ACL_ALLOW || r->dst_bits >= 0 || r->host[0] != '\0')) {
 			fprintf(stderr, "acl: line %d: fulltunnel is only for allow rules with dst any\n", lineno);
 			goto fail;
 		}
@@ -402,62 +417,63 @@ fail:
 int acl_check(const unsigned char *pkt, int len, const posture_report_t *posture,
 		const user_identity_t *who, const tag_set_t *tags)
 {
-	struct in_addr src, dst;
 	unsigned char  proto;
-	unsigned short dport = 0;
-	int            ihl, i, later;
+	ip_pkt_t       pk;
+	int            ports, later, i;
 
-	if (len < IP_MIN_HDR) {
-		return ACL_DENY; 
-	}
-
-	ihl = IP_IHL(pkt);
-	if (ihl < IP_MIN_HDR || ihl > len) {
+	if (len <= 0 || ip_parse(pkt, (size_t)len, &pk) < 0) {
 		return ACL_DENY;
 	}
 
-	memcpy(&src, pkt + IP_SRC_OFF, IP_ADDR_LEN);
-	memcpy(&dst, pkt + IP_DST_OFF, IP_ADDR_LEN);
-	proto = pkt[IP_PROTO_OFF];
+	/* IPv6 확장 헤더의 사슬을 끝까지 따라가지 못한 패킷은 어느 규칙에도 대지 않는다. 그 뒤에 숨은
+	 * 포트로 포트 규칙을 피하는 것을 막는다 (ippkt.h). */
+	if (!pk.complete) {
+		return ACL_DENY;
+	}
+	proto = pk.proto;
+	ports = proto == IPPROTO_NUM_TCP || proto == IPPROTO_NUM_UDP;
 
 	/* 뒷조각에는 포트가 없다 — 그 자리는 데이터다. 포트를 적은 deny 는 걸지 않고, allow 는 포트를
 	 * 보지 않고 맞춘다 (Cisco ACL 의 non-initial fragment 와 같다). 첫 조각은 포트로 판정되므로,
 	 * 첫 조각이 막힌 패킷은 목적지에서 합쳐지지 않고 뒷조각만으로는 아무것도 전달되지 않는다.
-	 * 겹치는 조각으로 첫 조각의 포트를 덮어쓰는 것은 Linux 가 합칠 때 버린다. */
-	later = IP_FRAG_OFF(pkt) != 0;
+	 * 겹치는 조각으로 첫 조각의 포트를 덮어쓰는 것은 Linux 가 합칠 때 버린다. IPv6 도 같다. */
+	later = pk.later_frag;
 
-	if ((proto == IPPROTO_TCP || proto == IPPROTO_UDP) && !later) {
-		if (len >= ihl + L4_DPORT_OFF + L4_PORT_LEN) {
-			memcpy(&dport, pkt + ihl + L4_DPORT_OFF, L4_PORT_LEN);
-		}
-		else {
-			return ACL_DENY;
-		}
-		dport = ntohs(dport);
+	/* 첫 조각인데 포트가 패킷 안에 없으면 판정할 수 없다. */
+	if (ports && !later && !pk.has_ports) {
+		return ACL_DENY;
 	}
 
 	for (i = 0; i < nrules; i++) {
 		struct acl_rule *r = &rules[i];
+		unsigned char want = r->proto;
 
-		if ((src.s_addr & r->src_mask.s_addr) != r->src_addr.s_addr) {
+		if (r->family != 0 && r->family != pk.version) {
+			continue;
+		}
+		if (!net_match(&pk.src, &r->src_net, r->src_bits)) {
 			continue;
 		}
 		if (!tag_match(&r->tags, tags)) {
 			continue;
 		}
-		if (r->host[0] != '\0' ? !host_match(r, dst) : (dst.s_addr & r->dst_mask.s_addr) != r->dst_addr.s_addr) {
+		if (r->host[0] != '\0' ? !host_match(r, &pk.dst) : !net_match(&pk.dst, &r->dst_net, r->dst_bits)) {
 			continue;
 		}
 
-		if (r->proto != ACL_ANY_PROTO && r->proto != proto) {
+		/* icmp 는 주소족의 ICMP 다. "any any icmp any allow" 는 ping 과 ping6 을 함께 연다. */
+		if (want == 1 && pk.version == 6) {
+			want = IPPROTO_NUM_ICMPV6;
+		}
+		if (want != ACL_ANY_PROTO && want != proto) {
 			continue;
 		}
 
-		if ((proto == IPPROTO_TCP || proto == IPPROTO_UDP) && later) {
+		if (ports && later) {
 			if (r->action == ACL_DENY && (r->dport_lo != 0 || r->dport_hi != 65535)) continue;
 		}
-		else if (proto == IPPROTO_TCP || proto == IPPROTO_UDP) {
-			if (dport < r->dport_lo || dport > r->dport_hi) continue;
+		else if (ports) {
+			if (pk.dport < r->dport_lo || pk.dport > r->dport_hi) continue;
 		}
 
 		/* 주소와 포트로 규칙이 정해지고, 조건은 그 규칙 안에서 본다. 조건에 못 미쳤다고
@@ -477,15 +493,16 @@ int acl_check(const unsigned char *pkt, int len, const posture_report_t *posture
 	return ACL_DENY;
 }
 
-static int mask_bits(struct in_addr mask)
+int acl_has_ipv6(void)
 {
-	unsigned int m = ntohl(mask.s_addr);
-	int n = 0;
+	int i;
 
-	while (m & 0x80000000u) {
-		n++; m <<= 1;
+	for (i = 0; i < nrules; i++) {
+		if (rules[i].family != 4) {
+			return 1;
+		}
 	}
-	return n;
+	return 0;
 }
 
 int acl_count(void)
@@ -493,28 +510,39 @@ int acl_count(void)
 	return nrules;
 }
 
+/* "10.0.0.0/24", "fd00:20::/48", "any". out 은 IPPKT_ADDR_STRLEN + 4 이상. */
+static const char *net_str(const ip_addr_t *net, int bits, char *out)
+{
+	char a[IPPKT_ADDR_STRLEN];
+
+	if (bits < 0) {
+		strcpy(out, "any");
+	}
+	else {
+		snprintf(out, IPPKT_ADDR_STRLEN + 4, "%s/%d", ip_addr_str(net, a), bits);
+	}
+	return out;
+}
+
 void acl_dump(void)
 {
-	char a[INET_ADDRSTRLEN], b[INET_ADDRSTRLEN];
+	char a[IPPKT_ADDR_STRLEN + 4], b[IPPKT_ADDR_STRLEN + 4];
 	int  i, k;
 
 	printf("--- acl (%d rules) ---\n", nrules);
 	for (i = 0; i < nrules; i++) {
 		struct acl_rule *r = &rules[i];
 
-		inet_ntop(AF_INET, &r->src_addr, a, sizeof(a));
-		inet_ntop(AF_INET, &r->dst_addr, b, sizeof(b));
-
+		net_str(&r->src_net, r->src_bits, a);
 		if (r->host[0] != '\0') {
-			printf("[%d] %s/%d -> host=%s (%d addresses) proto=%d dport=%u-%u %s", i,
-					a, mask_bits(r->src_mask), r->host, r->n_host_addr,
+			printf("[%d] %s -> host=%s (%d addresses) proto=%d dport=%u-%u %s", i,
+					a, r->host, r->n_host_addr,
 					r->proto, r->dport_lo, r->dport_hi,
 					r->action == ACL_ALLOW ? "allow" : "deny");
 		}
 		else {
-			printf("[%d] %s/%d -> %s/%d proto=%d dport=%u-%u %s", i,
-					a, mask_bits(r->src_mask),
-					b, mask_bits(r->dst_mask),
+			printf("[%d] %s -> %s proto=%d dport=%u-%u %s", i,
+					a, net_str(&r->dst_net, r->dst_bits, b),
 					r->proto, r->dport_lo, r->dport_hi,
 					r->action == ACL_ALLOW ? "allow" : "deny");
 		}
@@ -578,42 +606,123 @@ int acl_routes(struct in_addr src, const tag_set_t *tags, struct in_addr subnet,
 {
 	struct in_addr subnet_mask;
 	const struct acl_rule *r;
-	int bits;
+	ip_addr_t src4;
+	uint32_t dst;
 	int n = 0;
 	int i, h;
 
 	*dropped = 0;
 	subnet_mask.s_addr = subnet_bits == 0 ? 0 : htonl(0xFFFFFFFFu << (32 - subnet_bits));
+	memset(&src4, 0, sizeof(src4));
+	src4.family = 4;
+	memcpy(src4.a, &src.s_addr, 4);
 
 	for (i = 0; i < nrules; i++) {
 		r = &rules[i];
 
-		if (r->action != ACL_ALLOW ||
-				(src.s_addr & r->src_mask.s_addr) != r->src_addr.s_addr ||
+		if (r->action != ACL_ALLOW || r->family == 6 ||
+				!net_match(&src4, &r->src_net, r->src_bits) ||
 				!tag_match(&r->tags, tags) ||
-				(r->dst_mask.s_addr == 0 && !r->full_tunnel && r->host[0] == '\0')) {
+				(r->dst_bits < 0 && !r->full_tunnel && r->host[0] == '\0')) {
 			continue;
 		}
 
-		/* 이름 규칙은 지금 붙은 주소마다 /32 다. */
+		/* 이름 규칙은 지금 붙은 IPv4 주소마다 /32 다. */
 		if (r->host[0] != '\0') {
 			for (h = 0; h < r->n_host_addr; h++) {
-				if ((r->host_addr[h] & subnet_mask.s_addr) == subnet.s_addr && subnet_bits > 0) {
+				if (r->host_addr[h].family != 4) {
 					continue;
 				}
-				n = route_add(out, n, max, r->host_addr[h], 32, dropped);
+				memcpy(&dst, r->host_addr[h].a, 4);
+				if ((dst & subnet_mask.s_addr) == subnet.s_addr && subnet_bits > 0) {
+					continue;
+				}
+				n = route_add(out, n, max, dst, 32, dropped);
 			}
 			continue;
 		}
 
 		/* dst any 는 "어디로 가든" 허용한다는 뜻이지 경로를 바꾸라는 뜻이 아니다. 기본 경로는
 		 * fulltunnel 을 적은 규칙에서만 나온다. */
-		bits = mask_bits(r->dst_mask);
-		if (bits > 0 && bits >= subnet_bits && (r->dst_addr.s_addr & subnet_mask.s_addr) == subnet.s_addr) {
+		if (r->dst_bits < 0) {
+			n = route_add(out, n, max, 0, 0, dropped);
+			continue;
+		}
+		memcpy(&dst, r->dst_net.a, 4);
+		if (r->dst_bits >= subnet_bits && (dst & subnet_mask.s_addr) == subnet.s_addr) {
 			continue;
 		}
 
-		n = route_add(out, n, max, r->dst_addr.s_addr, bits, dropped);
+		n = route_add(out, n, max, dst, r->dst_bits, dropped);
+	}
+
+	return n;
+}
+
+static int route6_add(net_route6_t *out, int n, int max, const uint8_t addr[16], int bits, int *dropped)
+{
+	int k;
+
+	for (k = 0; k < n; k++) {
+		if (memcmp(out[k].addr, addr, 16) == 0 && out[k].prefix_len == bits) {
+			return n;
+		}
+	}
+	if (n == max) {
+		(*dropped)++;
+		return n;
+	}
+	memcpy(out[n].addr, addr, 16);
+	out[n].prefix_len = (uint8_t)bits;
+	return n + 1;
+}
+
+/* acl_routes 와 같은 규칙으로 IPv6 경로를 모은다. subnet 은 서버의 /64. */
+int acl_routes6(const uint8_t src[16], const tag_set_t *tags, const uint8_t subnet[16],
+		net_route6_t *out, int max, int *dropped)
+{
+	static const uint8_t zero[16] = { 0 };
+	const struct acl_rule *r;
+	ip_addr_t src6, sub6;
+	int n = 0;
+	int i, h;
+
+	*dropped = 0;
+	memset(&src6, 0, sizeof(src6));
+	src6.family = 6;
+	memcpy(src6.a, src, 16);
+	sub6 = src6;
+	memcpy(sub6.a, subnet, 16);
+
+	for (i = 0; i < nrules; i++) {
+		r = &rules[i];
+
+		if (r->action != ACL_ALLOW || r->family == 4 ||
+				!net_match(&src6, &r->src_net, r->src_bits) ||
+				!tag_match(&r->tags, tags) ||
+				(r->dst_bits < 0 && !r->full_tunnel && r->host[0] == '\0')) {
+			continue;
+		}
+
+		if (r->host[0] != '\0') {
+			for (h = 0; h < r->n_host_addr; h++) {
+				if (r->host_addr[h].family != 6 || ip_prefix_match(&r->host_addr[h], &sub6, 64)) {
+					continue;
+				}
+				n = route6_add(out, n, max, r->host_addr[h].a, 128, dropped);
+			}
+			continue;
+		}
+
+		if (r->dst_bits < 0) {
+			n = route6_add(out, n, max, zero, 0, dropped);
+			continue;
+		}
+		if (r->dst_bits >= 64 && ip_prefix_match(&r->dst_net, &sub6, 64)) {
+			continue;
+		}
+
+		n = route6_add(out, n, max, r->dst_net.a, r->dst_bits, dropped);
 	}
 
 	return n;

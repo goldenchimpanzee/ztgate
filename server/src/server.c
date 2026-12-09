@@ -183,17 +183,27 @@ static int net_config_for(const device_t *dev, net_config_t *cfg, int version)
 	cfg->prefix_len = (uint8_t)tun_prefix;
 	cfg->mtu = (uint16_t)tun_mtu;
 
-	/* IPv6 터널 주소는 IPv4 터널 주소에서 만든다 (tun6.h). v11 아래의 세션은 받을 자리가 없다. */
-	if (tun6_enabled() && version >= PROTOCOL_VERSION_IPV6) {
-		tun6_addr_of(dev->tun_ip, cfg->tun_ip6);
-		cfg->prefix6_len = 64;
-	}
-
 	/* 커넥터에는 경로를 내려 주지 않는다. 그 대역은 커넥터 쪽에서 바로 붙어 있는
 	 * 네트워크이고, 같은 대역을 터널로 보내라고 하면 자기 네트워크로 가는 길을 잃는다. */
 	if (acl_enabled && dev->n_connector == 0) {
 		cfg->n_routes = (uint8_t)acl_routes(dev->tun_ip, &dev->tags, tun_subnet_of(dev->tun_ip),
 				tun_prefix, cfg->routes, NET_MAX_ROUTES, &dropped);
+	}
+
+	/* IPv6 터널 주소는 IPv4 터널 주소에서 만든다 (tun6.h). v11 아래의 세션은 받을 자리가 없다. */
+	if (tun6_enabled() && version >= PROTOCOL_VERSION_IPV6) {
+		uint8_t subnet6[16];
+		int dropped6 = 0;
+
+		tun6_addr_of(dev->tun_ip, cfg->tun_ip6);
+		cfg->prefix6_len = 64;
+		memcpy(subnet6, cfg->tun_ip6, 8);
+		memset(subnet6 + 8, 0, 8);
+		if (acl_enabled && dev->n_connector == 0) {
+			cfg->n_routes6 = (uint8_t)acl_routes6(cfg->tun_ip6, &dev->tags, subnet6,
+					cfg->routes6, NET_MAX_ROUTES6, &dropped6);
+			dropped += dropped6;
+		}
 	}
 
 	/* 내부 DNS 도 같다. 커넥터는 그 내부망 안에 있어 자기 DNS 를 이미 쓴다. */
@@ -1464,11 +1474,11 @@ static int verify_token(const char *idp_file)
 
 /* 데이터 패킷 (MSG_TYPE_DATA). 표의 읽기 잠금 아래에서 돈다 — 세션과 기기와 규칙은 그동안 바뀌지
  * 않는다. 세션의 바뀌는 칸은 peer->lock 으로 고친다 (위의 "워커"). */
-/* 터널 안 IPv6 (ADR 0018, IPv6 계획 3단계의 첫 조각). -6 을 받은 서버만 나른다.
+/* 터널 안 IPv6 (ADR 0018, IPv6 계획 3단계). -6 을 받은 서버만 나른다.
  *
- * 출발지는 이 세션의 IPv6 터널 주소여야 한다. ACL 에는 아직 IPv6 규칙이 없으므로 규칙 파일이
- * 있으면 모두 막는다 — 관리자가 IPv4 규칙만 적었는데 IPv6 로는 열려 있으면 안 된다. 규칙 파일이
- * 없으면 IPv4 처럼 터널 대역 안(서버와 다른 기기)까지만 통과시킨다. 커넥터의 IPv6 는 4단계다. */
+ * 출발지는 이 세션의 IPv6 터널 주소여야 한다. 규칙 파일이 있으면 IPv4 와 같은 acl_check 로 판정한다 —
+ * IPv6 규칙이 없으면 모두 막힌다 (기본 거부). 규칙 파일이 없으면 IPv4 처럼 터널 대역 안(서버와 다른
+ * 기기)까지만 통과시킨다. 커넥터의 IPv6 는 4단계다. */
 static void udp_data6(int tun_fd, peer_t *peer, const uint8_t *ip, int n,
 		const net_ep_t *src, socklen_t srclen)
 {
@@ -1477,6 +1487,7 @@ static void udp_data6(int tun_fd, peer_t *peer, const uint8_t *ip, int n,
 	struct in_addr dst4;
 	uint8_t mine[16];
 	ip_pkt_t pk;
+	int verdict;
 
 	if (!tun6_enabled() || ip_parse(ip, (size_t)n, &pk) < 0) {
 		LOG_LIMITED(LOG_DROP, "[drop] IPv6 in the tunnel idx=%08x: %s\n", peer->session_idx,
@@ -1497,15 +1508,32 @@ static void udp_data6(int tun_fd, peer_t *peer, const uint8_t *ip, int n,
 		return;
 	}
 
-	if (acl_enabled || !tun6_v4_of(pk.dst.a, &dst4) ||
-			tun_subnet_of(dst4).s_addr != tun_subnet_of(peer->inner).s_addr) {
+	if (acl_enabled) {
+		verdict = acl_check(ip, n, &peer->posture, peer->logged_in ? &peer->user : NULL, &dev->tags);
+	}
+	else {
+		verdict = tun6_v4_of(pk.dst.a, &dst4) &&
+			tun_subnet_of(dst4).s_addr == tun_subnet_of(peer->inner).s_addr ? ACL_ALLOW : ACL_DENY;
+	}
+	if (verdict != ACL_ALLOW) {
 		STAT_INC(acl_denied);
-		LOG_LIMITED(LOG_DENY, "[deny] %s -> %s proto=%d (%d bytes) %s\n",
+		if (verdict == ACL_DENY_POSTURE) {
+			STAT_INC(acl_denied_posture);
+		}
+		if (verdict == ACL_DENY_USER) {
+			STAT_INC(acl_denied_user);
+		}
+		LOG_LIMITED(LOG_DENY, "[deny] %s -> %s proto=%d (%d bytes)%s\n",
 				ip_addr_str(&pk.src, sb), ip_addr_str(&pk.dst, db), pk.proto, n,
-				acl_enabled ? "no IPv6 rules yet" : "outside the tunnel subnet (no acl file)");
+				!acl_enabled ? " outside the tunnel subnet (no acl file)" :
+				verdict == ACL_DENY_POSTURE ? " posture below the rule" :
+				verdict == ACL_DENY_USER ? " rule is for other users" :
+				!acl_has_ipv6() ? " the acl has no IPv6 rules" : "");
 		PEER_LOCK(peer);
 		peer->acl_denied++;
-		audit_access(peer, ip, n, 0, acl_enabled ? "acl" : "no_acl_file");
+		audit_access(peer, ip, n, 0, !acl_enabled ? "no_acl_file" :
+				verdict == ACL_DENY_POSTURE ? "posture" :
+				verdict == ACL_DENY_USER ? "user" : "acl");
 		PEER_UNLOCK(peer);
 		return;
 	}
@@ -1820,13 +1848,20 @@ static void tun_in(int32_t sock, uint8_t *packet, size_t cap, int n)
 
 	ip = packet + PKT_HDR_LEN;
 	if (n >= IPPKT_V6_HDR && IP_VERSION(ip) == 6) {
-		/* 터널 대역 안에서 온 것만 넘긴다 (서버 자신의 주소, 다른 기기). 대역 밖에서 오는 IPv6 는
-		 * 아직 나르지 않는다 — 그 길의 ACL 과 흐름 표(-F)가 3단계의 남은 조각이다. 대역 안의
-		 * 목적지는 IPv4 짝으로 세션을 찾는다. */
-		if (!tun6_v4_of(ip + 24, &inner) || !tun6_v4_of(ip + 8, &from) ||
-				tun_subnet_of(from).s_addr != tun_subnet_of(inner).s_addr) {
-			LOG_VERBOSE("[skip] IPv6 from the tun outside the tunnel prefix (%d bytes)\n", n);
+		/* 목적지가 터널 대역 안이면 IPv4 짝으로 세션을 찾는다. 대역 밖에서 오는 것(ACL 이 연 내부망의
+		 * 답)은 -F 의 흐름 표가 아직 IPv6 를 모르므로, -F 일 때는 들이지 않는다. */
+		if (!tun6_v4_of(ip + 24, &inner)) {
+			LOG_VERBOSE("[skip] IPv6 from the tun to outside the tunnel prefix (%d bytes)\n", n);
 			return;
+		}
+		if (!tun6_v4_of(ip + 8, &from)) {
+			if (flow_enabled()) {
+				LOG_LIMITED(LOG_DENY, "[deny] IPv6 from outside the tunnel to %s: the flow table (-F) does not track IPv6 yet\n",
+						ip_str(inner, ib));
+				STAT_INC(flow_dropped);
+				return;
+			}
+			from = inner;	/* 아래의 -F 검사를 건너뛴다 */
 		}
 	}
 	else if (n < IP_MIN_HDR || IP_VERSION(ip) != 4) {

@@ -7,6 +7,7 @@
 
 #include "proto.h"
 #include "policy.h"
+#include "ippkt.h"
 
 /* ACL 의 줄 수. 서버를 띄울 때 정한다 (-R, server.env 의 MAX_RULES). 패킷마다 위에서부터 훑으므로
  * 크게 두면 규칙이 많은 만큼 패킷이 느려진다. */
@@ -29,12 +30,16 @@ enum acl_action {
     ACL_DENY_USER = 3
 };
 
+/* 규칙 하나는 한 주소족이다 (docs/decisions/0018-ipv6-in-tunnel.md). 출발지와 목적지를 둘 다 주소로
+ * 적으면 같은 주소족이어야 하고, any 는 패킷의 주소족에 맞춘다. 그래서 출발지와 목적지가 모두 any 인
+ * 규칙은 IPv4 와 IPv6 모두에 맞는다 (family 0). */
 struct acl_rule {
-    struct in_addr src_addr;
-    struct in_addr src_mask;
-    struct in_addr dst_addr;
-    struct in_addr dst_mask;
-    unsigned char  proto;  
+    uint8_t        family;		/* 4 / 6, 둘 다 any 면 0 */
+    ip_addr_t      src_net;		/* src_bits 가 -1 이면 any */
+    ip_addr_t      dst_net;
+    int            src_bits;
+    int            dst_bits;
+    unsigned char  proto;		/* icmp(1) 는 IPv6 패킷에서는 ICMPv6(58) 로 맞춘다 */
     unsigned short dport_lo;
     unsigned short dport_hi;
     int            action;
@@ -54,7 +59,7 @@ struct acl_rule {
     /* host=<이름> 이면 목적지는 dst_addr / dst_mask 가 아니라 아래 주소들이다. 주소가 없으면
      * (아직 풀리지 않았으면) 이 규칙은 아무 패킷에도 맞지 않는다. */
     char           host[ACL_HOST_LEN];
-    uint32_t       host_addr[ACL_HOST_ADDRS];
+    ip_addr_t      host_addr[ACL_HOST_ADDRS];	/* A 와 AAAA */
     int            n_host_addr;
 };
 
@@ -76,5 +81,13 @@ int  acl_count(void);
  * dropped 에 적는다. */
 int  acl_routes(struct in_addr src, const tag_set_t *tags, struct in_addr subnet, int subnet_bits,
 		net_route_t *out, int max, int *dropped);
+
+/* acl_routes 의 IPv6 판. src 는 그 기기의 IPv6 터널 주소, subnet 은 서버의 /64 (그 안은 빼고).
+ * fulltunnel 은 ::/0 이다. */
+int  acl_routes6(const uint8_t src[16], const tag_set_t *tags, const uint8_t subnet[16],
+		net_route6_t *out, int max, int *dropped);
+
+/* IPv6 규칙이 하나라도 있으면 1. 없으면 IPv6 는 모두 막힌다 (콘솔과 상태가 알린다). */
+int  acl_has_ipv6(void);
 
 #endif /* ACL_H */

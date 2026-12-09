@@ -2247,9 +2247,9 @@ def rekey_v9_tests(path):
 
 
 def tunnel6_tests(path):
-    """터널 안 IPv6 의 첫 조각 (-6, ADR 0018). 기기의 IPv6 주소는 IPv4 터널 주소에서 만들어 v11 설정에
-    실리고, 서버는 터널 대역 안의 IPv6 를 나른다. ACL 에는 아직 IPv6 규칙이 없어 규칙 파일이 있으면 모두
-    막는다. -6 이 없는 서버는 IPv6 를 나르지 않는다."""
+    """터널 안 IPv6 (-6, ADR 0018). 기기의 IPv6 주소는 IPv4 터널 주소에서 만들어 v11 설정에 실리고,
+    규칙 파일이 없으면 서버는 터널 대역 안의 IPv6 를 나른다. 규칙 파일이 있으면 IPv6 규칙으로 판정한다
+    (규칙 하나는 한 주소족, any 는 둘 다). -6 이 없는 서버는 IPv6 를 나르지 않는다."""
     global VERSION
     for bad in ("fd00::/48", "2001:db8::/64", "fd00::1/64", "fd00::", "x/64"):
         r = subprocess.run([SERVER, "-6", bad, str(PORT), path], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
@@ -2289,16 +2289,69 @@ def tunnel6_tests(path):
         srv.stop()
 
     fd, acl_path = tempfile.mkstemp(prefix="acl.", suffix=".conf")
-    with os.fdopen(fd, "w") as f:
-        f.write("10.0.0.0/24 10.0.0.1 icmp any allow\n")
+
+    def rules(*lines):
+        with open(acl_path, "w") as f:
+            f.write("".join(l + "\n" for l in lines))
+
+    rules("10.0.0.0/24 10.0.0.1 icmp any allow")
     srv = Server(path, acl_path, opts=["-6", TUN6 + "/64"])
     try:
         c = Client()
+        send = lambda pkt: (c.send(pkt), c.recv())[1]
         idx = session(c)
         before = len(srv.text())
-        check_data("ipv6: with an acl file every IPv6 packet is denied (no IPv6 rules yet)",
-                   (c.send(data(idx, None, echo6_request(me, server6, 4))), c.recv())[1], "no response")
-        expect("ipv6: ...and says so", "no IPv6 rules yet" in srv.text()[before:], True)
+        check_data("ipv6 acl: only IPv4 rules, IPv6 is denied",
+                   send(data(idx, None, echo6_request(me, server6, 4))), "no response")
+        expect("ipv6 acl: ...and the log says there are no IPv6 rules",
+               "the acl has no IPv6 rules" in srv.text()[before:], True)
+        check_data("ipv6 acl: ...while IPv4 passes", send(data(idx, None, echo_request(TUN_IP, socket.inet_aton("10.0.0.1"), 5))),
+                   "echo reply")
+
+        rules("any %sa00:1 icmp any allow" % TUN6)
+        srv.reload()
+        check_data("ipv6 acl: an IPv6 rule (icmp is ICMPv6 there)",
+                   send(data(idx, None, echo6_request(me, server6, 6))), "echo6 reply")
+        # 막힌 IPv4 에는 서버가 ICMP 금지(type 3 code 13)로 답한다 (send_prohibited).
+        check_data("ipv6 acl: ...and does not open IPv4", send(data(idx, None, echo_request(TUN_IP, socket.inet_aton("10.0.0.1"), 7))),
+                   "DATA (not an echo reply)")
+
+        rules("any any icmp any allow")
+        srv.reload()
+        check_data("ipv6 acl: any any icmp opens ping", send(data(idx, None, echo_request(TUN_IP, socket.inet_aton("10.0.0.1"), 8))),
+                   "echo reply")
+        check_data("ipv6 acl: ...and ping6", send(data(idx, None, echo6_request(me, server6, 9))), "echo6 reply")
+
+        rules("%sa00:0/120 %sa00:1 icmp6 any allow" % (TUN6, TUN6))
+        srv.reload()
+        check_data("ipv6 acl: icmp6, IPv6 source prefix", send(data(idx, None, echo6_request(me, server6, 10))), "echo6 reply")
+
+        for bad, why in (("10.0.0.0/24 fd00::/48 tcp 22 allow", "different address families"),
+                         ("10.0.0.0/24 10.0.0.1 icmp6 any allow", "icmp6 in an IPv4 rule"),
+                         ("any fd00::/129 any any allow", "parse error")):
+            rules(bad)
+            before = len(srv.text())
+            srv.reload()
+            expect("ipv6 acl: refused: %s" % bad, why in srv.text()[before:], True)
+        check_data("ipv6 acl: ...the last good rules stay", send(data(idx, None, echo6_request(me, server6, 11))), "echo6 reply")
+
+        # 경로: IPv6 allow 규칙의 목적지가 v11 설정의 IPv6 경로로 내려간다. 터널 대역 안은 빼고,
+        # fulltunnel 은 ::/0 이다. IPv4 경로에는 섞이지 않는다.
+        rules("any fd00:20::/48 tcp 22 allow",
+              "any %s/64 icmp any allow" % TUN6,
+              "10.0.0.0/24 10.20.0.0/16 tcp 22 allow",
+              "any fd00:30::5 udp 53 deny")
+        srv.reload()
+        c2 = Client()
+        session(c2)
+        expect("ipv6 acl: IPv6 routes from IPv6 allow rules", c2.config,
+               "10.0.0.3/24 mtu 1400 routes 10.20.0.0/16 ipv6 %sa00:3/64 routes fd00:20::/48" % TUN6)
+        rules("any any any any allow fulltunnel")
+        srv.reload()
+        c2 = Client()
+        session(c2)
+        expect("ipv6 acl: fulltunnel gives ::/0 too", c2.config,
+               "10.0.0.3/24 mtu 1400 routes 0.0.0.0/0 ipv6 %sa00:3/64 routes ::/0" % TUN6)
     finally:
         srv.stop()
         os.unlink(acl_path)
