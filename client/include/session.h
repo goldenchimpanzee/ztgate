@@ -73,9 +73,15 @@ int session_pending(const vpn_session_t *s);
 
 /* 등록된 기기로 세션을 연다. 열려 있던 세션은 닫고 새로 연다. posture 는 AUTH 에 실을
  * 이번 보고다. server_pub 이 있으면(등록 때 받은 서버 공개키) CHALLENGE 의 공개키가 그것과
- * 같을 때만 답한다. NULL 이면 CHALLENGE 의 것을 쓴다. HS_OK / HS_FAIL / HS_DENIED. */
+ * 같을 때만 답한다. NULL 이면 CHALLENGE 의 것을 쓴다. HS_OK / HS_FAIL / HS_DENIED.
+ *
+ * next_server_pub 이 있으면(서버 키 회전, identity.h 의 다음 신원) CHALLENGE 의 공개키가 그것일 때
+ * next_key 로 답하고, 열리면 *used_next 를 1 로 둔다. 고른 키는 이번 핸드셰이크 안에만 둔다 — 다음
+ * 공개키는 모든 기기가 알아 누구나 그것으로 CHALLENGE 를 만들 수 있으므로, 수락의 tag 가 맞은 뒤에만
+ * 부르는 쪽이 다음 신원을 지금 신원으로 올린다. */
 int session_handshake(vpn_session_t *s, const uint8_t id[DEVICE_ID_LEN],
 		const uint8_t key[AUTH_KEY_LEN], const uint8_t *server_pub,
+		const uint8_t *next_key, const uint8_t *next_server_pub, int *used_next,
 		const posture_report_t *posture);
 
 /* 등록 코드로 서버에 이 기기(id)를 올린다 (proto.h 의 "기기 등록", v8). 코드에서 뽑은

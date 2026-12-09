@@ -334,8 +334,10 @@ static int deny_verified(const session_hs_t *hs, const uint8_t key[AUTH_KEY_LEN]
  *   S -> C  RES_HANDSHAKE     세션 idx + 서버의 일회용 공개키 + 설정 + tag   (또는 DENY 와 사유) */
 int session_handshake(vpn_session_t *s, const uint8_t id[DEVICE_ID_LEN],
 		const uint8_t key[AUTH_KEY_LEN], const uint8_t *server_pub,
+		const uint8_t *next_key, const uint8_t *next_server_pub, int *used_next,
 		const posture_report_t *posture)
 {
+	const uint8_t *use_key = key;
 	uint8_t res[BUF_SIZE];
 	const uint8_t *body;
 	session_hs_t hs;
@@ -351,10 +353,14 @@ int session_handshake(vpn_session_t *s, const uint8_t id[DEVICE_ID_LEN],
 	session_close(s);
 	memset(&hs, 0, sizeof(hs));
 
+	if (used_next != NULL) {
+		*used_next = 0;
+	}
 	for (tries = 1; tries <= HS_RETRY; tries++) {
 		printf("[HS] request %d/%d\n", tries, HS_RETRY);
 		hs_reset(&hs);
 		loose_deny = 0;
+		use_key = key;
 		if (send_request(s) < 0) {
 			goto out;
 		}
@@ -381,12 +387,17 @@ int session_handshake(vpn_session_t *s, const uint8_t id[DEVICE_ID_LEN],
 					}
 					/* 등록 때 받은 서버 공개키와 다르면 그 공개키로 ID 를 감싸지 않는다. 진짜
 					 * 서버의 CHALLENGE 가 따로 오면 그것에 답한다. */
-					if (server_pub != NULL &&
+					/* 서버 키 회전을 끝낸 서버는 다음 키로 CHALLENGE 한다. 그때는 다음 신원으로 답한다. */
+					if (next_server_pub != NULL && crypt_equal(next_server_pub, body + AUTH_NONCE_LEN, VPN_PUB_LEN)) {
+						use_key = next_key;
+						printf("[HS] the server uses its next key; answering with the next identity\n");
+					}
+					else if (server_pub != NULL &&
 							!crypt_equal(server_pub, body + AUTH_NONCE_LEN, VPN_PUB_LEN)) {
 						printf("[HS] the server's key is not the one this device enrolled with; ignoring that challenge\n");
 						continue;
 					}
-					if (send_auth(s, &hs, id, key, body, posture) < 0) {
+					if (send_auth(s, &hs, id, use_key, body, posture) < 0) {
 						goto out;
 					}
 					/* 서버가 이 시도를 받아 CHALLENGE 로 답했으니 그 앞에 온 거절은 이 서버의 답이 아니다. */
@@ -401,7 +412,7 @@ int session_handshake(vpn_session_t *s, const uint8_t id[DEVICE_ID_LEN],
 						continue;
 					}
 
-					if (deny_verified(&hs, key, body)) {
+					if (deny_verified(&hs, use_key, body)) {
 						s->deny_reason = body[0];
 						printf("[HS] denied: %s\n", session_deny_name(body[0]));
 						ret = HS_DENIED;
@@ -423,12 +434,15 @@ int session_handshake(vpn_session_t *s, const uint8_t id[DEVICE_ID_LEN],
 					if (!hs.auth_sent || h.session_idx == 0 || n < (int)RES_HS_MIN_LEN) {
 						continue;
 					}
-					if (accept_response(s, &hs, key, res, n, h.session_idx) < 0) {
+					if (accept_response(s, &hs, use_key, res, n, h.session_idx) < 0) {
 						printf("[HS] response did not verify, ignored\n");
 						continue;
 					}
 
 					printf("[HS] established idx=%08x\n", s->idx);
+					if (used_next != NULL) {
+						*used_next = use_key != key;
+					}
 					ret = HS_OK;
 					goto out;
 
@@ -481,7 +495,7 @@ int session_enroll(vpn_session_t *s, const char *code, const uint8_t id[DEVICE_I
 	}
 
 	/* 아직 서버 공개키를 모른다. 이번만은 CHALLENGE 의 것으로 감싼다. */
-	switch (session_handshake(s, tmp_id, tmp_key, NULL, posture)) {
+	switch (session_handshake(s, tmp_id, tmp_key, NULL, NULL, NULL, NULL, posture)) {
 		case HS_OK:
 			break;
 		case HS_DENIED:

@@ -13,7 +13,13 @@
  * 한 줄이다. 서버의 기기 목록(devices.conf)의 앞 두 칸과 같은 모양이라 눈으로 맞춰 볼 수 있다.
  * 세 번째 칸은 등록 코드로 올라간 기기가 그때 받은 서버 공개키다 (v9). 핸드셰이크에서 서버가
  * 내미는 공개키가 이것과 다르면 그 답을 받지 않는다 — 사이에 낀 쪽이 공개키를 바꿔 끼워 감싼
- * 기기 ID 를 보는 것을 막는다. 손으로 올린 기기(enroll 만 한 기기)에는 없다. */
+ * 기기 ID 를 보는 것을 막는다. 손으로 올린 기기(enroll 만 한 기기)에는 없다.
+ *
+ * 서버 키 회전 중이면 둘째 줄에 다음 신원이 있다 (docs/decisions/0013-server-key-rotation.md):
+ *
+ *   next <다음 기기 키 64 hex> <다음 서버 공개키 128 hex> <이 기기의 새 공개키 128 hex>
+ *
+ * 서버가 다음 키로 CHALLENGE 하면 이것으로 답하고, 수락의 tag 가 맞으면 첫 줄로 올린다. */
 
 #include <stdint.h>
 
@@ -30,6 +36,11 @@ typedef struct identity {
 	uint8_t key[AUTH_KEY_LEN];
 	uint8_t server_pub[VPN_PUB_LEN_WIRE];
 	int has_server_pub;
+
+	uint8_t next_key[AUTH_KEY_LEN];
+	uint8_t next_server_pub[VPN_PUB_LEN_WIRE];
+	uint8_t next_pub[VPN_PUB_LEN_WIRE];
+	int has_next;
 } identity_t;
 
 int identity_load(const char *path, identity_t *out);

@@ -14,6 +14,9 @@
 #define IDENTITY_LINE_LEN	(DEVICE_ID_LEN * 2 + 1 + AUTH_KEY_LEN * 2 + 1)
 #define IDENTITY_PUB_OFF	(DEVICE_ID_LEN * 2 + 1 + AUTH_KEY_LEN * 2)
 #define IDENTITY_LINE_MAX	(IDENTITY_LINE_LEN + 1 + VPN_PUB_LEN_WIRE * 2)
+/* 둘째 줄: "next " + 키(64) + 공백 + 서버 공개키(128) + 공백 + 기기 공개키(128) + 줄바꿈 */
+#define IDENTITY_NEXT_LEN	(5 + AUTH_KEY_LEN * 2 + 1 + VPN_PUB_LEN_WIRE * 2 + 1 + VPN_PUB_LEN_WIRE * 2 + 1)
+#define IDENTITY_FILE_MAX	(IDENTITY_LINE_MAX + IDENTITY_NEXT_LEN)
 #define IDENTITY_DIR_MODE	0700
 #define IDENTITY_FILE_MODE	0600
 
@@ -45,7 +48,7 @@ static void hex_encode(const uint8_t *in, size_t len, char *out)
 
 int identity_load(const char *path, identity_t *out)
 {
-	char line[IDENTITY_LINE_MAX + 1];
+	char line[IDENTITY_FILE_MAX + 1];
 	struct stat st;
 	ssize_t n;
 	int fd;
@@ -95,6 +98,20 @@ int identity_load(const char *path, identity_t *out)
 		}
 		out->has_server_pub = 1;
 	}
+	out->has_next = 0;
+	if (out->has_server_pub && n > IDENTITY_LINE_MAX) {
+		const char *p = line + IDENTITY_LINE_MAX;
+
+		if (n < IDENTITY_FILE_MAX - 1 || strncmp(p, "next ", 5) != 0 ||
+				hex_decode(p + 5, out->next_key, AUTH_KEY_LEN) < 0 ||
+				hex_decode(p + 5 + AUTH_KEY_LEN * 2 + 1, out->next_server_pub, VPN_PUB_LEN_WIRE) < 0 ||
+				hex_decode(p + 5 + AUTH_KEY_LEN * 2 + 1 + VPN_PUB_LEN_WIRE * 2 + 1, out->next_pub,
+					VPN_PUB_LEN_WIRE) < 0) {
+			fprintf(stderr, "%s: the second line must be \"next <key> <server public key> <public key>\"\n", path);
+			goto out;
+		}
+		out->has_next = 1;
+	}
 	ret = IDENTITY_OK;
 
 out:
@@ -111,6 +128,7 @@ int identity_generate(identity_t *out)
 		return IDENTITY_ERROR;
 	}
 	out->has_server_pub = 0;
+	out->has_next = 0;
 
 	return IDENTITY_OK;
 }
@@ -133,7 +151,7 @@ static int sync_dir(const char *dir)
 
 int identity_save(const char *path, const identity_t *dev)
 {
-	char line[IDENTITY_LINE_MAX];
+	char line[IDENTITY_FILE_MAX];
 	size_t len = IDENTITY_LINE_LEN;
 	char tmp[PATH_MAX];
 	char dir_buf[PATH_MAX];
@@ -163,6 +181,18 @@ int identity_save(const char *path, const identity_t *dev)
 		len = IDENTITY_LINE_MAX;
 	}
 	line[len - 1] = '\n';
+	if (dev->has_server_pub && dev->has_next) {
+		char *p = line + len;
+
+		memcpy(p, "next ", 5);
+		hex_encode(dev->next_key, AUTH_KEY_LEN, p + 5);
+		p[5 + AUTH_KEY_LEN * 2] = ' ';
+		hex_encode(dev->next_server_pub, VPN_PUB_LEN_WIRE, p + 5 + AUTH_KEY_LEN * 2 + 1);
+		p[5 + AUTH_KEY_LEN * 2 + 1 + VPN_PUB_LEN_WIRE * 2] = ' ';
+		hex_encode(dev->next_pub, VPN_PUB_LEN_WIRE, p + 5 + AUTH_KEY_LEN * 2 + 1 + VPN_PUB_LEN_WIRE * 2 + 1);
+		p[IDENTITY_NEXT_LEN - 1] = '\n';
+		len += IDENTITY_NEXT_LEN;
+	}
 
 	/* 처음부터 0600 으로 만든다. 만든 뒤에 chmod 하면 그 사이에 다른 사람이 열어 둘 수 있다.
 	 * 지난번에 쓰다 만 임시 파일은 지우고 새로 만든다. */

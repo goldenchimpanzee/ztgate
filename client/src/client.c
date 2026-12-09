@@ -22,6 +22,8 @@
 #include "posture.h"
 #include "session.h"
 #include "connector.h"
+#include "crypt.h"
+#include "secure.h"
 
 /* Linux 클라이언트. 명령과 옵션은 usage() 가 전부 보여 준다.
  *
@@ -75,6 +77,8 @@ static const char *server_str(const server_addr_t *a, int port, char *out, size_
 typedef struct client {
 	vpn_session_t session;
 	identity_t ident;
+	const char *ident_path;		/* 서버 키 회전의 다음 신원을 여기에 저장한다 */
+	int rot_noted;			/* 서버가 새 공개키를 기록했다고 로그에 남겼다 */
 	netcfg_t net;
 	posture_report_t posture;	/* 마지막으로 보고한 값 */
 	uint64_t last_rx_ms;
@@ -228,8 +232,80 @@ static int handshake(client_t *c)
 	printf("[HS] posture: kernel=%u firewall=%s antivirus=%s disk=%s\n", c->posture.os_build,
 			state_name(c->posture.firewall), state_name(c->posture.antivirus), state_name(c->posture.disk));
 
-	return session_handshake(&c->session, c->ident.id, c->ident.key,
-			c->ident.has_server_pub ? c->ident.server_pub : NULL, &c->posture);
+	{
+		identity_t *id = &c->ident;
+		int used_next = 0;
+		int r = session_handshake(&c->session, id->id, id->key, id->has_server_pub ? id->server_pub : NULL,
+				id->has_next ? id->next_key : NULL, id->has_next ? id->next_server_pub : NULL, &used_next,
+				&c->posture);
+
+		/* 서버가 회전을 끝냈고 다음 신원으로 열렸다. 그것을 지금 신원으로 올린다. 저장하지 못하면 다음
+		 * 연결도 다음 신원으로 열리므로(서버는 같은 키를 쓴다) 이번에는 로그만 남긴다. */
+		if (r == HS_OK && used_next) {
+			memcpy(id->key, id->next_key, AUTH_KEY_LEN);
+			memcpy(id->server_pub, id->next_server_pub, VPN_PUB_LEN_WIRE);
+			id->has_next = 0;
+			crypt_wipe(id->next_key, sizeof(id->next_key));
+			c->rot_noted = 0;
+			if (c->ident_path == NULL || identity_save(c->ident_path, id) != IDENTITY_OK) {
+				fprintf(stderr, "[rotate] connected with the new server key, but could not save the identity\n");
+			}
+			else {
+				printf("[rotate] the server switched keys; this device now uses its new identity\n");
+			}
+		}
+		return r;
+	}
+}
+
+/* 서버 키 회전 (docs/decisions/0013-server-key-rotation.md). 서버가 keepalive 답에 다음 키를 알리면 새 키
+ * 쌍을 만들어 다음 신원으로 먼저 저장하고, 그 공개키를 ROTATE 로 올린다. 서버가 기록했다고(recorded 가
+ * 새 공개키의 해시) 답할 때까지 답마다 다시 보낸다. 공유 키 기기(서버 공개키를 모르는 기기)는 하지 않는다. */
+static void rotate_step(client_t *c, const rot_info_t *rot)
+{
+	identity_t *id = &c->ident;
+	uint8_t packet[PKT_OVERHEAD + ROTATE_PAYLOAD_LEN];
+	uint8_t want[VPN_HASH_LEN];
+
+	if (!rot->active || !id->has_server_pub || c->ident_path == NULL) {
+		return;
+	}
+	if (!id->has_next || !crypt_equal(id->next_server_pub, rot->next_pub, VPN_PUB_LEN)) {
+		identity_t next = *id;
+		crypt_ecdh_t *e = crypt_ecdh_new(next.next_pub);
+
+		if (e == NULL || secure_static_key(e, rot->next_pub, next.next_pub, rot->next_pub, next.next_key) < 0) {
+			crypt_ecdh_free(e);
+			fprintf(stderr, "[rotate] the server's next key is not usable\n");
+			return;
+		}
+		crypt_ecdh_free(e);
+		memcpy(next.next_server_pub, rot->next_pub, VPN_PUB_LEN);
+		next.has_next = 1;
+		/* 서버에 올리기 전에 저장한다. 올린 뒤에 죽으면 서버는 기록했는데 기기는 그 키를 모르게 된다. */
+		if (identity_save(c->ident_path, &next) != IDENTITY_OK) {
+			crypt_wipe(&next, sizeof(next));
+			fprintf(stderr, "[rotate] could not save the next identity\n");
+			return;
+		}
+		*id = next;
+		crypt_wipe(&next, sizeof(next));
+		c->rot_noted = 0;
+		printf("[rotate] the server is changing its key; made the next identity\n");
+	}
+
+	crypt_sha256(id->next_pub, VPN_PUB_LEN, want);
+	if (crypt_equal(want, rot->recorded, VPN_HASH_LEN)) {
+		if (!c->rot_noted) {
+			printf("[rotate] the server recorded this device's next key\n");
+			c->rot_noted = 1;
+		}
+		return;
+	}
+	memcpy(packet + PKT_HDR_LEN, id->next_pub, ROTATE_PAYLOAD_LEN);
+	if (session_send(&c->session, MSG_TYPE_ROTATE, packet, sizeof(packet), ROTATE_PAYLOAD_LEN) < 0) {
+		fprintf(stderr, "[rotate] send failed\n");
+	}
 }
 
 /* 서버의 keepalive 응답에는 지금의 터널 설정이 통째로 실려 온다. 경로나 MTU 만 바뀌었으면
@@ -247,6 +323,7 @@ static void netcfg_refresh(client_t *c, const uint8_t *body, int len)
 		printf("[cfg] unusable tunnel configuration in keepalive, kept the current one\n");
 		return;
 	}
+	rotate_step(c, &rot);
 
 	if (net_config_equal(&cfg, &c->net.applied)) {
 		return;
@@ -1267,6 +1344,7 @@ int main(int argc, char *argv[])
 		if (client.n_servers < 0) {
 			return 1;
 		}
+		client.ident_path = ident_path;
 		switch (identity_load(ident_path, &client.ident)) {
 			case IDENTITY_OK:
 				break;
