@@ -8,6 +8,7 @@
     --tcp-port N|none               UDP 가 막힌 네트워크의 기기용 TCP 포트
     --tunnel 주소/N                 터널 안의 서버 주소와 대역 (예: 10.0.0.1/24)
     --forward-out 인터페이스|none   터널에서 서버 뒤의 사내망으로 내보낼 인터페이스
+    --tunnel6 on|접두어/64|none     터널 안 IPv6 (ULA /64). on 이면 설치 때 만들어 둔 대역을 켠다
     --dns-server IP[,IP]|none       내부 DNS 서버 (IPv4, IPv6 각각 둘까지). none 이면 dns.conf 를 지운다
     --dns-domain 이름[,이름]        그 DNS 에 물을 도메인 (넷까지)
     --session-lifetime 초|none      세션 키를 바꾸는 주기 (기본 3600)
@@ -50,7 +51,8 @@ UNIT = "ztgate.service"
 # 서비스가 이 값 없이는 뜨지 않는다 (mcp/service.sh 가 set -u 로 읽는다). 기본값은 ztgate_ctl 의 readEnv 와 같다.
 REQUIRED = {"PORT": "9000", "TUN_IP": "10.0.0.1", "PREFIX": "24", "MTU": "1400"}
 # 서버가 시작할 때만 읽는 값. PUBLIC_ADDRESS 는 ztgate_ctl 만 읽으므로 바꿔도 다시 띄우지 않는다.
-RESTART_KEYS = {"PORT", "TCP_PORT", "TUN_IP", "PREFIX", "MTU", "FORWARD_OUT", "SESSION_LIFETIME"}
+RESTART_KEYS = {"PORT", "TCP_PORT", "TUN_IP", "PREFIX", "MTU", "FORWARD_OUT", "SESSION_LIFETIME", "TUN6_PREFIX"}
+ON_WORDS = ("on", "켜기")
 NONE_WORDS = ("none", "없음")
 
 ASSIGN = re.compile(r"^\s*([A-Z_][A-Z0-9_]*)=(.*)$")
@@ -103,6 +105,26 @@ def tunnel(text):
     if ip in (net.network_address, net.broadcast_address):
         raise Bad("%s 는 %s 대역 자신이나 브로드캐스트 주소라 서버에 쓸 수 없습니다" % (ip, net))
     return (str(ip), str(prefix))
+
+
+def tunnel6(text):
+    # server/src/tun6.c 와 같게: ULA(fc00::/7)의 /64 만. on 은 desired_values 가 설치 때의 대역으로 바꾼다.
+    if text.lower() in ON_WORDS:
+        return ("on",)
+    try:
+        net = ipaddress.IPv6Network(text)
+    except ValueError:
+        net = None
+    if net is None or "/" not in text or net.prefixlen != 64:
+        raise Bad("터널 안 IPv6 는 ULA 의 /64 로 적습니다 (예: fd12:3456:789a::/64): %s" % text)
+    if net.network_address not in ipaddress.IPv6Network("fc00::/7"):
+        raise Bad("터널 안 IPv6 는 ULA(fc00::/7) 대역만 씁니다: %s" % text)
+    return ("%s/64" % net.network_address.compressed,)
+
+
+def random_ula():
+    b = os.urandom(5)
+    return "fd%02x:%02x%02x:%02x%02x::/64" % tuple(b)
 
 
 def interface(text):
@@ -163,7 +185,7 @@ class Field:
         return "없음" if values[0] is None else self.sep.join(values)
 
 
-# 앞의 다섯은 server.env, dns.* 는 dns.conf 의 줄이다. 묻는 순서도 이 순서다.
+# dns.* 는 dns.conf 의 줄이고 나머지는 server.env 다. 묻는 순서도 이 순서다.
 FIELDS = [
     Field("public_address", "공개 주소 (기기가 닿는 이름이나 IP, 쉼표로 넷까지)", ("PUBLIC_ADDRESS",),
           optional(public_address)),
@@ -171,6 +193,7 @@ FIELDS = [
     Field("tcp_port", "TCP 포트 (UDP 가 막힌 기기용, none 이면 끔)", ("TCP_PORT",), optional(port)),
     Field("tunnel", "터널 주소/길이", ("TUN_IP", "PREFIX"), tunnel, sep="/"),
     Field("forward_out", "사내망으로 내보낼 인터페이스 (none 이면 내보내지 않음)", ("FORWARD_OUT",), optional(interface)),
+    Field("tunnel6", "터널 안 IPv6 (on, ULA /64, none 이면 끔)", ("TUN6_PREFIX",), optional(tunnel6), ask=False),
     Field("dns_server", "내부 DNS 서버 (쉼표로 IPv4, IPv6 각각 둘까지, none 이면 끔)", ("dns.server",), optional(dns_servers)),
     Field("dns_domain", "내부 DNS 에 물을 도메인 (쉼표로 넷까지)", ("dns.domain",), optional(dns_domains)),
     Field("session_lifetime", "세션 키 수명(초)", ("SESSION_LIFETIME",), optional(lifetime), ask=False),
@@ -401,6 +424,7 @@ def parse_args():
     ap.add_argument("--tcp-port")
     ap.add_argument("--tunnel")
     ap.add_argument("--forward-out")
+    ap.add_argument("--tunnel6")
     ap.add_argument("--dns-server")
     ap.add_argument("--dns-domain")
     ap.add_argument("--session-lifetime")
@@ -413,8 +437,9 @@ def parse_args():
     return ap.parse_args()
 
 
-def desired_values(a, current, interactive):
-    """옵션, 물어서 받은 값, 지금 값의 순으로 고른다. 틀린 옵션은 Bad 로 멈춘다."""
+def desired_values(a, current, interactive, hint6=None):
+    """옵션, 물어서 받은 값, 지금 값의 순으로 고른다. 틀린 옵션은 Bad 로 멈춘다. hint6 은 server.env 의
+    주석 '# TUN6_PREFIX=' 에 있던 대역이다 (postinst 가 장비마다 무작위로 만든다)."""
     want = dict(current)
     for field in FIELDS:
         cur = tuple(current[k] for k in field.keys)
@@ -429,6 +454,8 @@ def desired_values(a, current, interactive):
         else:
             got = cur
         want.update(zip(field.keys, got))
+    if want["TUN6_PREFIX"] == "on":
+        want["TUN6_PREFIX"] = current["TUN6_PREFIX"] or hint6 or random_ula()
     if (want["dns.server"] is None) != (want["dns.domain"] is None):
         raise Bad("내부 DNS 는 서버와 도메인을 함께 적습니다. 도메인이 없으면 서버가 기기에 내려 주지 않습니다")
     return want
@@ -474,7 +501,15 @@ def main():
 
     interactive = not a.yes and sys.stdin.isatty()
     try:
-        want = desired_values(a, current, interactive)
+        hint6 = None
+        for line in env_lines:
+            m = re.match(r"^\s*#\s*TUN6_PREFIX=(\S+)\s*$", line)
+            if m and hint6 is None:
+                try:
+                    hint6 = tunnel6(m.group(1))[0]
+                except Bad:
+                    pass
+        want = desired_values(a, current, interactive, hint6)
     except Bad as e:
         print("오류: " + str(e), file=sys.stderr)
         return 1
@@ -539,6 +574,8 @@ def main():
         if status.get("running"):
             print("  듣는 포트   " + ", ".join(ports))
             print("  터널        %s/%s%s" % (want["TUN_IP"], want["PREFIX"], " (%s)" % t["device"] if t.get("device") else ""))
+            if want["TUN6_PREFIX"]:
+                print("  터널 IPv6   " + want["TUN6_PREFIX"])
         for line in (status.get("last_log") or [])[-8:]:
             print("    " + str(line))
     elif status is not None:
@@ -546,6 +583,8 @@ def main():
     else:
         print("  듣는 포트   " + ", ".join(ports))
         print("  터널        %s/%s" % (want["TUN_IP"], want["PREFIX"]))
+        if want["TUN6_PREFIX"]:
+            print("  터널 IPv6   " + want["TUN6_PREFIX"])
     print("  공개 주소   " + (want["PUBLIC_ADDRESS"] or "없음 (--public-address 를 주면 초대 링크가 만들어집니다)"))
     if want["dns.server"]:
         print("  내부 DNS    %s (%s)" % (want["dns.server"], want["dns.domain"]))

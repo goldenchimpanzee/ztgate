@@ -234,6 +234,20 @@ def main():
     expect("public address only: one line changed",
            [a for a, b in zip(before.splitlines(), w.read().splitlines()) if a != b], ["PUBLIC_ADDRESS=vpn.example.com,203.0.113.5"])
 
+    w.run("--yes", "--tunnel6", "on")
+    expect("tunnel6 on: the hint postinst left becomes the setting, restart",
+           ([x for x in w.read().splitlines() if "TUN6" in x], w.changes()),
+           (["TUN6_PREFIX=fd3c:9a1b:44e2::/64"], ["restart ztgate.service"]))
+    w.run("--yes", "--tunnel6", "FD12:3456:789A:0::/64")
+    expect("tunnel6 prefix: written compressed", [x for x in w.read().splitlines() if "TUN6" in x],
+           ["TUN6_PREFIX=fd12:3456:789a::/64"])
+    w.run("--yes", "--tunnel6", "on")
+    expect("tunnel6 on again: keeps the one in use", ([x for x in w.read().splitlines() if "TUN6" in x], w.changes()),
+           (["TUN6_PREFIX=fd12:3456:789a::/64"], []))
+    w.run("--yes", "--tunnel6", "none")
+    expect("tunnel6 none: commented out, restart", ([x for x in w.read().splitlines() if "TUN6" in x], w.changes()),
+           (["# TUN6_PREFIX=fd12:3456:789a::/64"], ["restart ztgate.service"]))
+
     w.run("--yes", "--dns-server", "10.101.0.54")
     expect("dns server changed: reload, not restart", w.changes(), ["reload ztgate.service"])
     w.run("--yes", "--dns-server", "10.101.0.54,FD00:101::53")
@@ -286,6 +300,9 @@ def main():
         (["--dns-server", "fe80::53", "--dns-domain", "corp.example"], "쓸 수 없는 주소"),
         (["--dns-server", "fd00::1,fd00::2,fd00::3", "--dns-domain", "corp.example"], "각각 둘까지"),
         (["--session-lifetime", "1"], "2 부터 604800"),
+        (["--tunnel6", "2001:db8::/64"], "ULA(fc00::/7)"),
+        (["--tunnel6", "fd12::/48"], "ULA 의 /64"),
+        (["--tunnel6", "fd12::1"], "ULA 의 /64"),
     ]
     for args, why in bad:
         code, out, err = w.run("--yes", *args)
