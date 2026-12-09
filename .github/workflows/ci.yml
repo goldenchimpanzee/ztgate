@@ -252,6 +252,14 @@ jobs:
           echo "::notice title=rekey::$(enc < bench-out/rekey.md)"
           cat bench-out/rekey.md >> "$GITHUB_STEP_SUMMARY"
 
+      # 표의 크기(-S, -D, -R)를 키웠을 때 뜨는 시간, 메모리, 처리량. ACL 은 맞는 줄이 맨 끝이다.
+      - name: Table sizes (tools/loadgen/scale.sh)
+        run: |
+          sudo DUR=3 tools/loadgen/scale.sh bench-out
+          enc() { sed -e 's/%/%25/g' | sed -e ':a;N;$!ba;s/\n/%0A/g'; }
+          echo "::notice title=scale::$(enc < bench-out/scale.md)"
+          cat bench-out/scale.md >> "$GITHUB_STEP_SUMMARY"
+
       - uses: actions/upload-artifact@v4
         if: always()
         with:
