@@ -25,7 +25,7 @@ set -eu
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 DEPLOY=/opt/ztgate-mcp/libexec/ztgate-deploy
-UNITS="ztgate.service ztgate-console.service ztgate-exporter.service ztgate-jwks.service ztgate-jwks.timer ztgate-backup.service ztgate-backup.timer ztgate-sync.service ztgate-sync.path ztgate-sync.timer"
+UNITS="ztgate.service ztgate-console.service ztgate-exporter.service ztgate-jwks.service ztgate-jwks.timer ztgate-hosts.service ztgate-hosts.timer ztgate-backup.service ztgate-backup.timer ztgate-sync.service ztgate-sync.path ztgate-sync.timer"
 DROPIN=/etc/systemd/system/ztgate-console.service.d/listen.conf
 OLD_FILES="/usr/local/sbin/ztgate_ctl /usr/local/bin/ztgate_mcp /etc/sudoers.d/ztgate_mcp /opt/ztgate"
 

@@ -11,6 +11,7 @@
 #   /opt/ztgate/libexec/ztgate-setup             처음 설정. ztgate setup 이 부른다 (server.env, 방화벽, 서비스)
 #   /opt/ztgate/tools/ztgate_exporter.py         Prometheus 지표
 #   /opt/ztgate/tools/ztgate_jwks.py             JWKS 갱신
+#   /opt/ztgate/tools/ztgate_hosts.py            ACL 의 host= 이름 풀기 (+ ztgate-hosts.{service,timer}, ADR 0016)
 #   /opt/ztgate/tools/ztgate_console.py          웹 관리 콘솔
 #   /opt/ztgate/test/auth_check.py               ztgate_ctl 의 자체 시험이 돌린다
 #   /usr/sbin/ztgate_ctl                         관리 헬퍼 (node 가 있어야 돈다)
@@ -19,7 +20,7 @@
 #   /usr/sbin/ztgate-sync                        이중화: 주 서버의 설정을 부 서버들에 (+ .path, .timer. 켜지 않는다)
 #   /etc/logrotate.d/ztgate                      감사 로그 돌리기
 #   /usr/share/doc/ztgate-server/                라이선스(copyright)와 서드파티 고지
-#   /usr/lib/systemd/system/ztgate.service, ztgate-exporter.service, ztgate-console.service, ztgate-jwks.{service,timer}
+#   /usr/lib/systemd/system/ztgate.service, ztgate-exporter.service, ztgate-console.service, ztgate-jwks.{service,timer}, ztgate-hosts.{service,timer}
 #
 # 넣지 않는 것: MCP 서버(npm 의존성이 있다 — mcp/install.sh), /etc/ztgate 의 설정. 설정은 패키지의
 # 파일이 아니라서 제거하거나 업그레이드해도 남는다 (기기 목록과 서버 키를 잃지 않는다).
@@ -40,6 +41,7 @@ install -m 755 "$ROOT/packaging/ztgate-user.sh" "$S/opt/ztgate/libexec/ztgate-us
 install -m 755 "$ROOT/tools/cli/ztgate-setup" "$S/opt/ztgate/libexec/ztgate-setup"
 install -m 755 "$ROOT/tools/metrics/ztgate_exporter.py" "$S/opt/ztgate/tools/ztgate_exporter.py"
 install -m 755 "$ROOT/tools/idp/ztgate_jwks.py" "$S/opt/ztgate/tools/ztgate_jwks.py"
+install -m 755 "$ROOT/tools/hosts/ztgate_hosts.py" "$S/opt/ztgate/tools/ztgate_hosts.py"
 install -m 755 "$ROOT/tools/console/ztgate_console.py" "$S/opt/ztgate/tools/ztgate_console.py"
 install -m 644 "$ROOT/test/auth_check.py" "$S/opt/ztgate/test/auth_check.py"
 install -m 755 "$ROOT/mcp/ctl.cjs" "$S/usr/sbin/ztgate_ctl"
@@ -55,3 +57,4 @@ install -m 644 "$ROOT/mcp/ztgate.service" "$S/usr/lib/systemd/system/ztgate.serv
 install -m 644 "$ROOT/tools/metrics/ztgate-exporter.service" "$S/usr/lib/systemd/system/ztgate-exporter.service"
 install -m 644 "$ROOT/tools/console/ztgate-console.service" "$S/usr/lib/systemd/system/ztgate-console.service"
 install -m 644 "$ROOT/tools/idp/ztgate-jwks.service" "$ROOT/tools/idp/ztgate-jwks.timer" "$S/usr/lib/systemd/system/"
+install -m 644 "$ROOT/tools/hosts/ztgate-hosts.service" "$ROOT/tools/hosts/ztgate-hosts.timer" "$S/usr/lib/systemd/system/"
