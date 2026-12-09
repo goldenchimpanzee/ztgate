@@ -416,8 +416,8 @@ static int rekey_due(const peer_t *peer, time_t now)
 		 peer->secure.rx_max >= REKEY_AFTER_PACKETS);
 }
 
-/* 끊고 다시 열게 할 세션: 키를 바꿀 때가 된 v9 세션, 그리고 v10 세션 중 REKEY 를 보낸 지
- * 또는 새 키를 연 지 REKEY_TIMEOUT_SEC 가 지나도록 새 세션이 확인되지 않은 것. */
+/* 끊고 다시 열게 할 세션: REKEY 를 보낸 지 또는 새 키를 연 지 REKEY_TIMEOUT_SEC 가 지나도록
+ * 새 세션이 확인되지 않은 것. */
 static int rekey_overdue(const peer_t *peer, void *arg)
 {
 	const disconnect_ctx_t *ctx = arg;
@@ -425,15 +425,12 @@ static int rekey_overdue(const peer_t *peer, void *arg)
 	if (peer->enroll) {
 		return 0;
 	}
-	if (peer->version < PROTOCOL_VERSION_REKEY) {
-		return rekey_due(peer, ctx->now);
-	}
 
 	return (peer->rekey_at != 0 && ctx->now - peer->rekey_at >= REKEY_TIMEOUT_SEC) ||
 		(peer->tx_prev && ctx->now - peer->established_at >= REKEY_TIMEOUT_SEC);
 }
 
-/* v10 세션에는 끊지 않고 REKEY 를 보낸다. 잃을 수 있으므로 새 키가 열릴 때까지
+/* 끊지 않고 REKEY 를 보낸다. 잃을 수 있으므로 새 키가 열릴 때까지
  * KEEPALIVE_INTERVAL_SEC 마다 다시 보낸다. */
 static void send_rekey(peer_t *peer, void *arg)
 {
@@ -442,7 +439,7 @@ static void send_rekey(peer_t *peer, void *arg)
 	char ib[INET_ADDRSTRLEN];
 	int n;
 
-	if (peer->version < PROTOCOL_VERSION_REKEY || !rekey_due(peer, ctx->now)) {
+	if (!rekey_due(peer, ctx->now)) {
 		return;
 	}
 	if (peer->rekey_sent != 0 && ctx->now - peer->rekey_sent < KEEPALIVE_INTERVAL_SEC) {
@@ -1043,13 +1040,12 @@ static void handle_auth(int32_t sock, const uint8_t *packet, int32_t n,
 		return;
 	}
 
-	/* 서버가 REKEY 로 청한 뒤에 온 같은 기기의 v10 AUTH 는 키 교체다 (proto.h 의 "세션 키의
+	/* 서버가 REKEY 로 청한 뒤에 온 같은 기기의 AUTH 는 키 교체다 (proto.h 의 "세션 키의
 	 * 수명"). 세션은 그대로 두고 같은 자리에 새 번호와 키를 연다. 오간 양, 로그인한 사용자, 감사
 	 * 기록의 세션은 이어진다. 새 세션이 아직 확인되지 않았는데 다시 온 것(RES 를 잃었다)도 같다.
 	 * 그 밖의 다시 인증은 클라이언트가 처음부터 붙는 것이라 아래에서 새 세션으로 연다. */
 	peer = peer_lookup(tun_ip);
-	if (peer != NULL && !enrolling && !peer->enroll && version >= PROTOCOL_VERSION_REKEY &&
-			peer->version >= PROTOCOL_VERSION_REKEY && (peer->rekey_at != 0 || peer->tx_prev) &&
+	if (peer != NULL && !enrolling && !peer->enroll && (peer->rekey_at != 0 || peer->tx_prev) &&
 			memcmp(peer->device_id, dev->id, DEVICE_ID_LEN) == 0) {
 		if (peer_rekey(peer) < 0) {
 			printf("[HS] rekey failed for %s\n", ip_str(tun_ip, ib));

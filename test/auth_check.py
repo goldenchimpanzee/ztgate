@@ -39,8 +39,8 @@ SERVER = os.path.join(ROOT, "server", "bin", "vpn_server")
 PORT = int(next((a for a in sys.argv[1:] if a.isdigit()), 19000))
 # ZTGATE_WORKERS=N 이면 시험 서버를 -w N 으로 띄운다 (워커 여럿에서도 같은 판정이 나오는가).
 WORKERS = ["-w", os.environ["ZTGATE_WORKERS"]] if os.environ.get("ZTGATE_WORKERS") else []
-VERSION = 10           # 보내는 헤더의 버전. v9 클라이언트를 흉내 낼 때만 잠시 바꾼다 (rekey_tests)
-VERSION_MIN = 9
+VERSION = 11           # 보내는 헤더의 버전. v10 클라이언트를 흉내 낼 때만 잠시 바꾼다 (version_tests)
+VERSION_MIN = 10
 
 REQ_HANDSHAKE, RES_HANDSHAKE, DATA, KEEPALIVE, CHALLENGE, AUTH, DENY, ENROLL, LOGIN, DISCONNECT, VERSION_MSG, REKEY = range(1, 13)
 DISCONNECT_CLIENT_EXIT, DISCONNECT_SERVER_SHUTDOWN = 1, 2
@@ -220,7 +220,8 @@ def session_keys(dev_key, secret, auth_pkt, res_head):
 def config(raw):
     """net_config 를 읽기 쉬운 글로: "10.0.0.3/24 mtu 1400 routes 10.20.0.0/16,..." (proto.h).
 
-    형식이 맞지 않으면 "malformed". 길이는 경로 개수와 정확히 맞아야 한다."""
+    형식이 맞지 않으면 "malformed". 길이는 경로 개수와 정확히 맞아야 한다. 지금 흉내 내는
+    버전(VERSION)이 11 이상이면 끝의 IPv6 부분까지 있어야 한다."""
     if raw is None or len(raw) < 8:
         return "malformed"
     tun_ip, prefix, count, mtu = struct.unpack("!4sBBH", raw[:8])
@@ -241,10 +242,32 @@ def config(raw):
             return "malformed"
         names.append(raw[o + 1:o + 1 + raw[o]].decode())
         o += 1 + raw[o]
-    if o != len(raw):
-        return "malformed"
     if names:
         text += " dns %s@%s" % (",".join(names), ",".join(servers))
+
+    # v11: tun_ip6(16) | prefix6_len | n_routes6 | n_dns6 | routes6 x (addr(16) | prefix_len) | dns6 x 16.
+    # IPv6 를 내주지 않으면 모두 0 이다. 있을 때만 뒤에 붙여 적는다.
+    if VERSION >= 11:
+        if len(raw) < o + 19:
+            return "malformed"
+        tun6, plen6, n_r6, n_d6 = raw[o:o + 16], raw[o + 16], raw[o + 17], raw[o + 18]
+        o += 19
+        if len(raw) < o + 17 * n_r6 + 16 * n_d6:
+            return "malformed"
+        routes6 = ["%s/%d" % (socket.inet_ntop(socket.AF_INET6, raw[i:i + 16]), raw[i + 16])
+                   for i in range(o, o + 17 * n_r6, 17)]
+        o += 17 * n_r6
+        dns6 = [socket.inet_ntop(socket.AF_INET6, raw[i:i + 16]) for i in range(o, o + 16 * n_d6, 16)]
+        o += 16 * n_d6
+        if plen6:
+            text += " ipv6 %s/%d routes %s" % (socket.inet_ntop(socket.AF_INET6, tun6), plen6,
+                                               ",".join(routes6) or "-")
+            if dns6:
+                text += " dns %s" % ",".join(dns6)
+        elif tun6 != bytes(16) or n_r6 or n_d6:
+            return "malformed"
+    if o != len(raw):
+        return "malformed"
     return text
 
 
@@ -416,14 +439,14 @@ def handshake_tests():
     check("request too short", (c.send(header(REQ_HANDSHAKE) + DEV_ID[:8]), c.recv())[1], "no response")
     check("request without the padding (v8 shape: device id only)",
           (c.send(header(REQ_HANDSHAKE) + DEV_ID), c.recv())[1], "no response")
-    c.send(struct.pack("!BBHI", 8, REQ_HANDSHAKE, 0, 0) + DEV_ID)
-    check("previous protocol version (v8): told the range", c.recv(), "VERSION")
-    expect("...as header v10 | min 9 | max 10, no bigger than the request",
+    c.send(struct.pack("!BBHI", 9, REQ_HANDSHAKE, 0, 0) + bytes(REQ_LEN))
+    check("an old protocol version (v9): told the range", c.recv(), "VERSION")
+    expect("...as header v11 | min 10 | max 11, no bigger than the request",
            (c.raw[:2], c.raw[HDR_LEN:], len(c.raw) <= HDR_LEN + len(DEV_ID)),
            (bytes([VERSION, VERSION_MSG]), bytes([VERSION_MIN, VERSION]), True))
-    c.send(struct.pack("!BBHI", 11, REQ_HANDSHAKE, 0, 0) + bytes(REQ_LEN))
-    check("a newer protocol version (v11): told the range", c.recv(), "VERSION")
-    c.send(struct.pack("!BBHI", 8, AUTH, 0, 0) + bytes(AUTH_LEN))
+    c.send(struct.pack("!BBHI", 12, REQ_HANDSHAKE, 0, 0) + bytes(REQ_LEN))
+    check("a newer protocol version (v12): told the range", c.recv(), "VERSION")
+    c.send(struct.pack("!BBHI", 9, AUTH, 0, 0) + bytes(AUTH_LEN))
     check("another version's AUTH: not read, no answer", c.recv(), "no response")
     r = c.request()
     check("a request names no device and still gets a challenge", r, "CHALLENGE")
@@ -2091,24 +2114,9 @@ def shutdown_tests(path):
 
 
 def rekey_tests(path):
-    """세션 키의 수명(-L)이 다했을 때 (proto.h 의 "세션 키의 수명").
-
-    v9 클라이언트: 서버가 DISCONNECT(REKEY) 로 세션을 끝내고, 다시 핸드셰이크한 세션은 새 번호와
-    새 키로 열린다. 이전 세션의 키로 감싼 패킷은 더 이상 받지 않는다.
-    v10 클라이언트: 서버가 세션을 끝내지 않고 REKEY 를 보낸다. 다시 핸드셰이크하는 동안과 그 뒤
-    REKEY_GRACE_SEC 동안 옛 세션도 받고, 서버는 새 세션으로 무엇이든 받기 전까지 옛 키로 보낸다."""
-    global VERSION
-    VERSION = 9
-    try:
-        srv = rekey_v9_tests(path)
-    finally:
-        VERSION = 10
-    srv.stop()
-    rekey_v10_tests(path).stop()
-    return srv
-
-
-def rekey_v10_tests(path):
+    """세션 키의 수명(-L)이 다했을 때 (proto.h 의 "세션 키의 수명"). 서버가 세션을 끝내지 않고
+    REKEY 를 보낸다. 다시 핸드셰이크하는 동안과 그 뒤 REKEY_GRACE_SEC 동안 옛 세션도 받고,
+    서버는 새 세션으로 무엇이든 받기 전까지 옛 키로 보낸다."""
     GRACE = 10
     srv = Server(path, opts=["-L", "3"])
     c = Client()
@@ -2123,7 +2131,7 @@ def rekey_v10_tests(path):
         return None
 
     idx = session(c)
-    expect("rekey v10: the accept is in the client's version", c.raw[0], 10)
+    expect("rekey v10: the accept is in the client's version", c.raw[0], VERSION)
     old = SESSIONS[idx][:]
     r = None
     for _ in range(6):
@@ -2168,40 +2176,37 @@ def rekey_v10_tests(path):
     expect("rekey v10: the session goes on under the latest key", answer(keepalive(again)), ("KEEPALIVE", again))
     closes = [e for e in srv.events() if e["event"] == "session_close"]
     expect("rekey v10: no session was closed", closes, [])
+    srv.stop()
     return srv
 
 
-def rekey_v9_tests(path):
-    DISCONNECT_REKEY = 3
-    srv = Server(path, opts=["-L", "2"])
-    c = Client()
-    idx = session(c)
-    expect("rekey v9: a v9 client is answered in v9", c.raw[0], 9)
-    old = SESSIONS[idx][:]
-
-    r = None
-    for _ in range(5):
-        r = c.recv()
-        if r is not None and r[0] == DISCONNECT:
-            break
-    expect("rekey: the server ends the session when its key is old",
-           r and (r[0], r[1] == idx, r[2]), (DISCONNECT, True, bytes([DISCONNECT_REKEY])))
-
-    new = session(c)
-    expect("rekey: the next handshake opens a new session", new != idx, True)
-    expect("rekey: ...with new keys", SESSIONS[new][0] != old[0] and SESSIONS[new][1] != old[1], True)
-
-    # 새 세션부터 본다. 옛 세션이 답하지 않는 것을 기다리는 동안 새 세션도 수명(2초)이 다할 수 있다.
-    c.drain()
-    c.send(keepalive(new))
-    r = c.recv()
-    expect("rekey: the new session answers", r and r[0], KEEPALIVE)
-    c.send(keepalive(idx))
-    r = c.recv()        # 그동안 새 세션의 DISCONNECT 가 올 수 있다 — 옛 번호로 온 답만 따진다
-    expect("rekey: the old session no longer answers", describe(r) if r and r[1] == idx else "no response", "no response")
-
-    reasons = [e["reason"] for e in srv.events() if e["event"] == "session_close" and e.get("session") == "%08x" % idx]
-    expect("rekey: audited as rekey", reasons, ["rekey"])
+def version_tests(path):
+    """한 버전 아래(v10)의 클라이언트 (docs/decisions/0012, 0018). 서버는 세션을 연 버전으로 답하고,
+    v10 세션의 터널 설정에는 IPv6 부분을 붙이지 않는다. v11 세션에는 붙인다 (지금은 비어 있다).
+    config() 는 VERSION 의 모양만 읽으므로, 다른 모양이 오면 "malformed" 가 된다."""
+    global VERSION
+    fd, dns_path = tempfile.mkstemp(prefix="dns.", suffix=".conf")
+    with os.fdopen(fd, "w") as f:
+        f.write("server 10.0.0.53\ndomain corp.example\n")
+    want = "10.0.0.3/24 mtu 1400 routes - dns corp.example@10.0.0.53"
+    srv = Server(path, opts=["-d", dns_path])
+    try:
+        for v in (VERSION_MIN, VERSION):
+            VERSION = v
+            try:
+                c = Client()
+                idx = session(c)
+                expect("version v%d: the accept is in v%d" % (v, v), c.raw[0], v)
+                expect("version v%d: the handshake's config has the v%d shape" % (v, v), c.config, want)
+                c.send(keepalive(idx))
+                r = c.recv()
+                expect("version v%d: so has the keepalive's" % v,
+                       (c.raw[0], config(r[2])) if r and r[0] == KEEPALIVE else describe(r), (v, want))
+            finally:
+                VERSION = 11
+    finally:
+        os.unlink(dns_path)
+    srv.stop()
     return srv
 
 
@@ -2763,6 +2768,7 @@ def main():
         write_devices(path, LINE1, LINE2)
         logs.append(shutdown_tests(path).text())
         logs.append(rekey_tests(path).text())
+        logs.append(version_tests(path).text())
         logs.append(dns_tests(path).text())
         logs.append(tag_tests(path).text())
         logs.append(flow_tests(path).text())
