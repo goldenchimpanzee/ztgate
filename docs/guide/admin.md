@@ -26,7 +26,7 @@ sha256sum -c SHA256SUMS --ignore-missing
 
 받은 파일마다 `OK` 가 나와야 합니다. `FAILED` 가 나온 파일은 설치하지 않고 다시 받습니다. Windows 에서는 PowerShell 의 `Get-FileHash ztgate.msi` 가 보여 주는 값을 `SHA256SUMS` 의 `ztgate.msi` 줄과 비교합니다. `Get-FileHash` 는 대문자로 보여 주므로 대소문자는 달라도 됩니다.
 
-`ztgate.msi` 에는 아직 코드 서명이 없습니다. 브라우저로 받은 MSI 를 실행하면 Windows SmartScreen 이 게시자를 알 수 없다고 경고할 수 있습니다. 실행하기 전에 위처럼 sha256 을 확인합니다.
+`ztgate.msi` 에 코드 서명이 없는 버전은, 브라우저로 받은 MSI 를 실행하면 Windows SmartScreen 이 게시자를 알 수 없다고 경고할 수 있습니다. 실행하기 전에 위처럼 sha256 을 확인합니다. 서명한 버전이 깔린 PC 는 자동 업데이트도 같은 게시자가 서명한 MSI 만 설치합니다.
 
 Linux 장비는 파일을 받는 대신 서명한 패키지 저장소를 더해도 됩니다. 그러면 새 버전도 `apt upgrade` 나 `dnf upgrade` 로 받습니다.
 
