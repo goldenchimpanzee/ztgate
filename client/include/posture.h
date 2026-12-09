@@ -41,4 +41,8 @@ void posture_collect(posture_report_t *out);
  * (커넥터도 쓴다). */
 const char *nft_path(void);
 
+/* nft -f - 에 rules 를 넣는다. 셸을 거치지 않는다. nft 가 없거나 규칙을 받지 않으면 -1 (커넥터와
+ * 전체 터널의 IPv6 막기가 쓴다). */
+int nft_apply(const char *rules);
+
 #endif

@@ -9,6 +9,7 @@
 #include <sys/wait.h>
 
 #include "netcfg.h"
+#include "posture.h"
 
 /* 주소, MTU, 경로는 ioctl 로 넣는다 (ifconfig / route 가 쓰던 방식).
  *
@@ -107,7 +108,67 @@ static int tun_route(int sock, const netcfg_t *n, uint32_t addr, uint8_t prefix_
  *
  * 지금 쓰는 길은 /proc/net/route(main 표)에서 가장 긴 접두사, 그다음 가장 작은 metric 으로
  * 고른다. 정책 라우팅(ip rule)으로 다른 표를 쓰는 장비는 그 표를 보지 못한다. 고정한 뒤에
- * 바깥 네트워크가 바뀌면(와이파이 전환 등) /32 는 옛 게이트웨이를 가리킨 채 남는다. */
+ * 바깥 네트워크가 바뀌면(와이파이 전환 등) /32 는 옛 게이트웨이를 가리킨 채 남는다.
+ *
+ * 터널은 IPv4 만 싣는다. 그대로 두면 IPv6 가 되는 망에서는 IPv6 트래픽이 터널 밖으로 나가 전체 터널이
+ * "모든 트래픽" 이 아니게 된다. 그래서 전체 터널을 켜는 동안 nft 표 ztgate_fulltunnel6 으로 이 장비가
+ * 내보내는 IPv6 를 막는다 (docs/design/ipv6-tunnel-plan.md 의 0단계). lo, tun, 링크 로컬(fe80::/10),
+ * 멀티캐스트(ff00::/8 — 이웃 탐색)와 IPv6 로 적은 서버 주소만 남기고, 나머지는 ICMPv6 의 '관리자가
+ * 막음' 으로 거절해 앱이 기다리지 않고 IPv4 로 넘어가게 한다. nft 가 없으면 막지 못한다고 알리고
+ * IPv4 전체 터널은 그대로 켠다 (전에도 IPv6 는 밖으로 갔다). */
+
+#define V6_TABLE "ztgate_fulltunnel6"
+
+static void v6_unblock(netcfg_t *n)
+{
+	if (!n->v6_blocked) {
+		return;
+	}
+	if (nft_apply("delete table ip6 " V6_TABLE "\n") == 0) {
+		printf("[cfg] ipv6 outside the tunnel allowed again\n");
+	}
+	n->v6_blocked = 0;
+}
+
+static void v6_block(netcfg_t *n)
+{
+	char rules[1024], servers[NETCFG_SERVERS_MAX * (INET6_ADDRSTRLEN + 2) + 64];
+	char ib[INET6_ADDRSTRLEN];
+	size_t off = 0;
+	int i;
+
+	servers[0] = '\0';
+	for (i = 0; i < n->n_servers6; i++) {
+		inet_ntop(AF_INET6, &n->servers6[i], ib, sizeof(ib));
+		off += (size_t)snprintf(servers + off, sizeof(servers) - off, "%s%s",
+				i == 0 ? "\t\tip6 daddr { " : ", ", ib);
+	}
+	if (n->n_servers6 > 0) {
+		snprintf(servers + off, sizeof(servers) - off, " } accept\n");
+	}
+
+	/* 앞의 두 줄은 지난번에 지우지 못한 표를 지우는 관용구다 (connector.c 와 같다). */
+	snprintf(rules, sizeof(rules),
+		"table ip6 " V6_TABLE "\n"
+		"delete table ip6 " V6_TABLE "\n"
+		"table ip6 " V6_TABLE " {\n"
+		"\tchain output {\n"
+		"\t\ttype filter hook output priority 0; policy accept;\n"
+		"\t\toifname \"lo\" accept\n"
+		"\t\toifname \"%s\" accept\n"
+		"\t\tip6 daddr { fe80::/10, ff00::/8 } accept\n"
+		"%s"
+		"\t\treject with icmpv6 type admin-prohibited\n"
+		"\t}\n"
+		"}\n", n->ifname, servers);
+
+	if (nft_apply(rules) < 0) {
+		printf("[cfg] full tunnel: ipv6 outside the tunnel is NOT blocked (nft failed)\n");
+		return;
+	}
+	n->v6_blocked = 1;
+	printf("[cfg] full tunnel: ipv6 outside the tunnel blocked (%d ipv6 server(s) kept)\n", n->n_servers6);
+}
 
 static int best_route(const netcfg_t *n, uint32_t dst, uint32_t *gw, char dev[IFNAMSIZ])
 {
@@ -177,6 +238,7 @@ static void full_off(int sock, netcfg_t *n)
 		n->full = 0;
 		printf("[cfg] full tunnel off\n");
 	}
+	v6_unblock(n);
 	for (i = 0; i < n->n_pins; i++) {
 		if (pin_ctl(sock, &n->pins[i], SIOCDELRT) < 0 && errno != ESRCH) {
 			fprintf(stderr, "[cfg] server route %s/32 not removed: %s\n",
@@ -230,6 +292,7 @@ static void full_on(int sock, netcfg_t *n)
 	}
 	n->full = 1;
 	printf("[cfg] full tunnel on (%d server routes pinned)\n", n->n_servers);
+	v6_block(n);
 	return;
 
 fail:
@@ -452,7 +515,7 @@ void netcfg_close(netcfg_t *n)
 {
 	int sock;
 
-	if (!n->full && n->n_pins == 0) {
+	if (!n->full && n->n_pins == 0 && !n->v6_blocked) {
 		return;
 	}
 	sock = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);

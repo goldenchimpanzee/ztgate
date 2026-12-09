@@ -499,6 +499,26 @@ check "ipv6: the server sees an IPv6 endpoint" log_has "$SLOG" "<- [fd00:e2e::2]
 check "ipv6: ping through the tunnel" ping_ok "$SRV_TUN"
 kill "$CLI_PID"; wait "$CLI_PID" 2>/dev/null; CLI_PID=
 
+# 전체 터널 중의 IPv6 (docs/design/ipv6-tunnel-plan.md 의 0단계). 터널은 IPv4 만 실으므로 전체 터널을 켜는
+# 동안 터널 밖의 IPv6 는 막고, IPv6 로 적은 서버 주소(다른 서버로 넘어갈 때 쓴다)는 남긴다.
+V6_OTHER=fd00:e2e::99
+ip -6 addr add "$V6_OTHER/64" dev v-srv nodad
+check "ipv6: without the full tunnel, other ipv6 addresses are reachable" in_cli ping -6 -c 1 -W 1 "$V6_OTHER"
+nsenter -t "$NS_PID" -n --preserve-credentials "$CLIENT" -k "$IDENT" -i "$CLI_IF" \
+	run "$SRV_VETH,$SRV_V6" "$PORT" > "$WORK/client-v6block.log" 2>&1 &
+CLI_PID=$!
+check "ipv6: the full tunnel blocks ipv6 outside it, keeping the ipv6 server" \
+	wait_for 10 log_has "$WORK/client-v6block.log" "ipv6 outside the tunnel blocked (1 ipv6 server(s) kept)"
+check "ipv6: ...so another ipv6 address is refused at once" \
+	sh -c "nsenter -t $NS_PID -n --preserve-credentials ping -6 -c 1 -W 1 $V6_OTHER 2>&1 | grep -qi 'unreachable\|prohibited\|not permitted'"
+check "ipv6: ...the ipv6 server address stays reachable" in_cli ping -6 -c 1 -W 1 "$SRV_V6"
+check "ipv6: ...and the tunnel works" ping_ok "$SRV_TUN"
+kill "$CLI_PID"; wait "$CLI_PID" 2>/dev/null; CLI_PID=
+check "ipv6: when the client stops, the block is removed" \
+	log_has "$WORK/client-v6block.log" "ipv6 outside the tunnel allowed again"
+check "ipv6: ...no ztgate_fulltunnel6 table is left" sh -c "! nsenter -t $NS_PID -n --preserve-credentials nft list table ip6 ztgate_fulltunnel6 2>/dev/null"
+check "ipv6: ...and the other address is reachable again" in_cli ping -6 -c 1 -W 1 "$V6_OTHER"
+
 echo "== 10. dpop"
 DKEY=$WORK/dpop.pem
 DTOK=$WORK/dpop-token

@@ -750,9 +750,12 @@ static int run(client_t *c, const char *ifname)
 	strncpy(c->net.ifname, ifname, IFNAMSIZ - 1);
 	/* 터널 경로가 덮으면 안 되는 서버 주소. 경로는 IPv4 라 IPv6 서버는 덮일 일이 없다. */
 	c->net.n_servers = 0;
+	c->net.n_servers6 = 0;
 	for (i = 0; i < c->n_servers; i++) {
 		if (c->servers[i].sa.sa_family == AF_INET) {
 			c->net.servers[c->net.n_servers++] = c->servers[i].v4.sin_addr;
+		} else {
+			c->net.servers6[c->net.n_servers6++] = c->servers[i].v6.sin6_addr;
 		}
 	}
 	tun_fd = tun_alloc(c->net.ifname);

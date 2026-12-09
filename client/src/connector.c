@@ -33,58 +33,6 @@ int connector_ifname_ok(const char *name)
 	return 1;
 }
 
-/* nft -f - 에 규칙을 넣는다. 셸을 거치지 않는다 (posture.c 와 같은 이유). */
-static int nft_apply(const char *rules)
-{
-	const char *nft = nft_path();
-	int pipefd[2];
-	int status;
-	pid_t pid;
-	size_t len = strlen(rules), off = 0;
-	ssize_t w;
-
-	if (nft == NULL) {
-		fprintf(stderr, "[connector] nft not found\n");
-		return -1;
-	}
-	if (pipe(pipefd) < 0) {
-		perror("pipe");
-		return -1;
-	}
-
-	pid = fork();
-	if (pid < 0) {
-		perror("fork");
-		close(pipefd[0]);
-		close(pipefd[1]);
-		return -1;
-	}
-	if (pid == 0) {
-		dup2(pipefd[0], STDIN_FILENO);
-		close(pipefd[0]);
-		close(pipefd[1]);
-		execl(nft, "nft", "-f", "-", (char *)NULL);
-		_exit(127);
-	}
-
-	close(pipefd[0]);
-	while (off < len) {
-		w = write(pipefd[1], rules + off, len - off);
-		if (w <= 0) {
-			break;
-		}
-		off += (size_t)w;
-	}
-	close(pipefd[1]);
-
-	if (waitpid(pid, &status, 0) < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
-		fprintf(stderr, "[connector] nft rejected the rules\n");
-		return -1;
-	}
-
-	return 0;
-}
-
 static int write_forward(char v)
 {
 	int fd = open(IP_FORWARD, O_WRONLY | O_CLOEXEC);

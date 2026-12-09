@@ -28,6 +28,9 @@ typedef struct netcfg {
 	 * 그 서버가 죽고 다른 서버로 넘어갈 때 새 서버로 가는 패킷이 죽은 터널로 들어간다. */
 	struct in_addr servers[NETCFG_SERVERS_MAX];
 	int n_servers;
+	/* IPv6 로 적은 서버. 전체 터널 중 IPv6 를 막을 때 이 주소로 가는 것은 남긴다 (다른 서버로 넘어갈 때). */
+	struct in6_addr servers6[NETCFG_SERVERS_MAX];
+	int n_servers6;
 	net_config_t applied;
 	int has_applied;
 	/* 전체 터널. 서버가 /0 을 주면 서버 주소마다 지금의 길을 /32 로 고정하고
@@ -38,6 +41,8 @@ typedef struct netcfg {
 		char dev[IFNAMSIZ];
 	} pins[NETCFG_SERVERS_MAX];
 	int n_pins;
+	/* 전체 터널 중 터널 밖으로 나가는 IPv6 를 막는 nft 표(ztgate_fulltunnel6)를 걸었는가. */
+	int v6_blocked;
 } netcfg_t;
 
 /* 서버가 준 설정을 그대로 쓸 수 있는가. 서버는 인증된 상대지만, 받은 값을 커널에 넣기
