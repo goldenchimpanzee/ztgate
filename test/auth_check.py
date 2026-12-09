@@ -1441,6 +1441,9 @@ def flow_tests(path):
         expect("tcp: a SYN from the outside on the open pair is dropped", (tcp_flags()[0], dropped() - before), (None, 1))
         from_outside(7100, 41000, 0x10)
         expect("tcp: an ACK on the established connection is delivered", tcp_flags()[0], 0x10)
+        before = dropped()
+        rawtcp.sendto(tcp_segment(there, me, 7100, 41000, 0x10)[:12], ("10.0.0.3", 0))
+        expect("tcp: a segment cut before its flags is dropped", (tcp_flags()[0], dropped() - before), (None, 1))
         from_outside(7100, 41000, 0x11)
         expect("tcp: a FIN is delivered", tcp_flags()[0], 0x11)
 

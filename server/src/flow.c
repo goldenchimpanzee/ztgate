@@ -180,6 +180,10 @@ void flow_outbound(const uint8_t *ip, int len)
 	if (!enabled || !key(ip, len, 1, &k, &flags)) {
 		return;
 	}
+	/* 플래그 바이트까지 오지 않은 TCP 는 적지 않는다. -1 을 플래그로 읽으면 RST 로 보여 흐름을 지운다. */
+	if (k.proto == IPPROTO_NUM_TCP && flags == TCP_NOFLAGS) {
+		return;
+	}
 	if (k.proto == IPPROTO_NUM_TCP) {
 		k.state = (flags & TCP_FIN) ? TS_CLOSING : (flags & (TCP_SYN | TCP_ACK)) == TCP_SYN ? TS_SYN_SENT : TS_ESTABLISHED;
 	}
@@ -305,8 +309,11 @@ int flow_inbound_ok(const uint8_t *ip, int len)
 		return 0;
 	}
 
+	/* 플래그를 읽을 수 없는 TCP 는 상태를 따질 수 없으니 들이지 않는다. TCP_NOFLAGS 로 찾는 것은 ICMP
+	 * 오류에 담긴 앞부분뿐이다. */
 	if (!icmp_error(&p)) {
-		return key(ip, len, 0, &k, &flags) && lookup(&k, flags);
+		return key(ip, len, 0, &k, &flags) && !(k.proto == IPPROTO_NUM_TCP && flags == TCP_NOFLAGS) &&
+			lookup(&k, flags);
 	}
 
 	/* ICMP 오류: 안에 담긴 원래 패킷은 클라이언트가 보낸 것이다 (출발지가 클라이언트). 담긴 패킷을
