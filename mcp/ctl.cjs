@@ -45,7 +45,7 @@ const AUDIT_TAIL_BYTES = 4 * 1024 * 1024;
 
 /* server/include 의 값과 같아야 한다. 기기 수는 server.env 의 MAX_DEVICES 가 정한다 (envLimit). */
 const DEVICES_DEFAULT = 4096;
-const MAX_RULES = 1024;
+const RULES_DEFAULT = 1024;	/* server.env 의 MAX_RULES 가 없을 때 */
 const MAX_PENDING = 256;	/* server/include/enroll.h */
 const ENROLL_REQS_MAX = 256;	/* server/src/enroll.c 의 REQS_MAX (끝의 NUL 포함) */
 const ENROLL_CODE_LEN = 25;	/* lib/common/include/proto.h */
@@ -1386,8 +1386,10 @@ const COMMANDS = {
 		if (!Array.isArray(a.rules) || a.rules.length === 0) {
 			fail('rules must be a non-empty array (use acl_clear to turn the ACL off)');
 		}
-		if (a.rules.length > MAX_RULES) {
-			fail(`too many rules (max ${MAX_RULES})`);
+		const maxRules = envLimit('MAX_RULES', RULES_DEFAULT);
+
+		if (a.rules.length > maxRules) {
+			fail(`too many rules (max ${maxRules}, MAX_RULES in server.env)`);
 		}
 
 		a.rules.forEach((r, i) => {

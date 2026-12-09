@@ -8,20 +8,36 @@
 #include "acl.h"
 #include "common.h"
 
-static struct acl_rule rules[MAX_RULES];
+/* acl_init 이 잡는다. 아래의 staged 도 같은 수(cap)만큼이다. */
+static int             cap;
+static struct acl_rule *rules;
 static int             nrules;
 
 /* 파일은 여기에 먼저 읽고, 끝까지 문제없을 때만 위의 표로 옮긴다 (device.c 와 같다).
  * 서버가 도는 중에 다시 읽다가 중간 줄에서 실패하면, 앞의 몇 줄만 들어간 표가 남는다.
  * 기본이 거부라 대개는 닫히는 쪽이지만, 뒤에 있던 deny 가 빠지고 넓은 allow 만 남는
  * 경우에는 열린다. */
-static struct acl_rule staged[MAX_RULES];
+static struct acl_rule *staged;
 static int             nstaged;
 
-void acl_init(void)
+int acl_init(int max)
 {
-	memset(rules, 0, sizeof(rules));
+	if (max < 1 || max > RULES_LIMIT) {
+		return -1;
+	}
+	if (max != cap) {
+		free(rules);
+		free(staged);
+		rules = calloc((size_t)max, sizeof(*rules));
+		staged = calloc((size_t)max, sizeof(*staged));
+		if (!rules || !staged) {
+			cap = 0;
+			return -1;
+		}
+		cap = max;
+	}
 	nrules = 0;
+	return 0;
 }
 
 /* 10진수만 받는다. atoi 는 "l6" 을 0 으로, "80,443" 을 80 으로 읽어, 오타 하나가 /0 이나
@@ -174,8 +190,8 @@ int acl_load(const char *path)
 			return -1;
 		}
 
-		if (nstaged >= MAX_RULES) {
-			fprintf(stderr, "acl: too many rules (max %d)\n", MAX_RULES);
+		if (nstaged >= cap) {
+			fprintf(stderr, "acl: too many rules (max %d, -R / MAX_RULES)\n", cap);
 			fclose(fp);
 			return -1;
 		}
@@ -257,7 +273,7 @@ int acl_load(const char *path)
 
 	fclose(fp);
 
-	memcpy(rules, staged, sizeof(rules));
+	memcpy(rules, staged, (size_t)nstaged * sizeof(*rules));
 	nrules = nstaged;
 
 	return nrules;

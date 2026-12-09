@@ -1867,6 +1867,7 @@ int main(int argc, char *argv[])
 	int opt;
 	int max_sessions = PEERS_DEFAULT;
 	int max_devices = DEVICES_DEFAULT;
+	int max_rules = RULES_DEFAULT;
 	int status_fd = -1;
 	const char *status_path = NULL;
 	const char *enroll_path = NULL;
@@ -1900,7 +1901,7 @@ int main(int argc, char *argv[])
 		return serverkey_generate(argv[2]) == 0 ? 0 : 1;
 	}
 
-	while ((opt = getopt(argc, argv, "s:n:m:a:e:u:d:k:L:S:D:w:t:r:Fv")) != -1) {
+	while ((opt = getopt(argc, argv, "s:n:m:a:e:u:d:k:L:S:D:R:w:t:r:Fv")) != -1) {
 		if (opt == 's') {
 			status_path = optarg;
 		}
@@ -1992,6 +1993,14 @@ int main(int argc, char *argv[])
 			}
 			max_devices = (int)v;
 		}
+		else if (opt == 'R') {
+			long v = strtol(optarg, &end, 10);
+			if (*end != '\0' || v < 1 || v > RULES_LIMIT) {
+				fprintf(stderr, "invalid number of ACL rules (1..%d) : %s\n", RULES_LIMIT, optarg);
+				return 1;
+			}
+			max_rules = (int)v;
+		}
 		else {
 			argc = 0;
 			break;
@@ -2006,11 +2015,12 @@ int main(int argc, char *argv[])
 	}
 
 	if (argc != 3 && argc != 4) {
-		fprintf(stderr, "usage: %s [-s status-socket] [-a audit-log] [-e enroll-file] [-u idp-file] [-d dns-file] [-k server-key] [-n tunnel-prefix-len] [-m tunnel-mtu] [-L session-lifetime-sec] [-S sessions] [-D devices] [-w workers] [-r auth-per-sec] [-F] [-t tcp-port] [-v] <port> <device-file> [acl-file]\n", argv[0]);
+		fprintf(stderr, "usage: %s [-s status-socket] [-a audit-log] [-e enroll-file] [-u idp-file] [-d dns-file] [-k server-key] [-n tunnel-prefix-len] [-m tunnel-mtu] [-L session-lifetime-sec] [-S sessions] [-D devices] [-R acl-rules] [-w workers] [-r auth-per-sec] [-F] [-t tcp-port] [-v] <port> <device-file> [acl-file]\n", argv[0]);
 		fprintf(stderr, "       -L: re-key every session after this many seconds (default %d)\n", SESSION_LIFETIME_SEC);
 		fprintf(stderr, "       -S: concurrent sessions the table holds (default %d, at most %d);\n", PEERS_DEFAULT, PEERS_LIMIT);
 		fprintf(stderr, "           when full, a new session takes the slot of the one idle longest\n");
 		fprintf(stderr, "       -D: devices the device list may hold (default %d, at most %d)\n", DEVICES_DEFAULT, DEVICES_LIMIT);
+		fprintf(stderr, "       -R: lines the ACL may hold (default %d, at most %d); every packet scans them\n", RULES_DEFAULT, RULES_LIMIT);
 		fprintf(stderr, "       -w: worker threads, each with its own UDP socket and tun queue (default 1)\n");
 		fprintf(stderr, "       -F: stateful: toward a client, pass only replies to flows the client opened\n");
 		fprintf(stderr, "       -t: also take sessions over TCP on this port (e.g. 443) for networks that block UDP\n");
@@ -2037,7 +2047,11 @@ int main(int argc, char *argv[])
 		return 1;
 	}
 	printf("[cfg] session table: %d\n", max_sessions);
-	acl_init();
+	if (acl_init(max_rules) < 0) {
+		fprintf(stderr, "cannot allocate the ACL table (%d rules)\n", max_rules);
+		return 1;
+	}
+	printf("[cfg] acl table: %d\n", max_rules);
 	if (device_init(max_devices) < 0) {
 		fprintf(stderr, "cannot allocate the device table (%d devices)\n", max_devices);
 		return 1;

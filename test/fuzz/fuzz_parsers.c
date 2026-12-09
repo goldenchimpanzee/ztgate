@@ -117,7 +117,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 			free(s);
 		}
 		if (n > 0 && in[0] & 1) {
-			acl_init();
+			acl_init(RULES_DEFAULT);
 			fuzz_file(acl_load, in, n);
 		}
 		else {

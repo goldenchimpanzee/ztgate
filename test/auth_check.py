@@ -2131,6 +2131,22 @@ def capacity_tests(path):
     expect("capacity: a list longer than -D is refused at start",
            p.returncode != 0 and b"too many devices (max %d" % (SCALE_DEVICES - 1) in p.stdout, True)
 
+    # ACL 의 줄 수 (-R).
+    fd, acl = tempfile.mkstemp(prefix="acl.", suffix=".conf")
+    with os.fdopen(fd, "w") as f:
+        f.write("10.0.0.0/16 10.20.0.0/16 tcp 22 allow\n" * 3)
+    try:
+        for bad in ("0", "65537", "3x"):
+            p = subprocess.run([SERVER, "-R", bad, str(PORT), path, acl], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            expect("capacity: -R %s refused" % bad,
+                   p.returncode != 0 and b"invalid number of ACL rules" in p.stdout, True)
+        p = subprocess.run([SERVER, "-n", "16", "-R", "2", str(PORT), path, acl],
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        expect("capacity: an ACL longer than -R is refused at start",
+               p.returncode != 0 and b"too many rules (max 2" in p.stdout, True)
+    finally:
+        os.unlink(acl)
+
     srv = Server(path, opts=["-n", "16", "-S", "8", "-D", str(SCALE_DEVICES)])
     try:
         c = Client()

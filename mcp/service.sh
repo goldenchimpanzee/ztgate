@@ -10,6 +10,7 @@
 # SESSION_LIFETIME=<초> 가 있으면 세션 키를 그 주기로 바꾼다 (vpn_server -L, 기본 3600).
 # MAX_SESSIONS=<수> 가 있으면 동시 세션을 그만큼 받는다 (vpn_server -S, 기본 4096, 많아야 65536).
 # MAX_DEVICES=<수> 가 있으면 기기 목록에 그만큼 둘 수 있다 (vpn_server -D, 기본 4096).
+# MAX_RULES=<수> 가 있으면 ACL 에 그만큼 둘 수 있다 (vpn_server -R, 기본 1024).
 
 set -eu
 
@@ -107,6 +108,9 @@ run)
 	fi
 	if [ -n "${MAX_DEVICES:-}" ]; then
 		args+=(-D "$MAX_DEVICES")
+	fi
+	if [ -n "${MAX_RULES:-}" ]; then
+		args+=(-R "$MAX_RULES")
 	fi
 
 	# 내부 DNS 는 dns.conf 가 있을 때만 내려 준다 (README 의 "내부 DNS").

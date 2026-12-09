@@ -6,7 +6,10 @@
 #include "proto.h"
 #include "policy.h"
 
-#define MAX_RULES     1024
+/* ACL 의 줄 수. 서버를 띄울 때 정한다 (-R, server.env 의 MAX_RULES). 패킷마다 위에서부터 훑으므로
+ * 크게 두면 규칙이 많은 만큼 패킷이 느려진다. */
+#define RULES_DEFAULT 1024
+#define RULES_LIMIT   65536
 #define ACL_ANY_PROTO 0
 
 /* 규칙의 action 은 ACL_DENY / ACL_ALLOW 둘뿐이다. ACL_DENY_POSTURE 와 ACL_DENY_USER 는
@@ -42,7 +45,9 @@ struct acl_rule {
     int            full_tunnel;
 };
 
-void acl_init(void);
+/* 규칙 max 줄을 담을 표를 잡고 비운다 (1..RULES_LIMIT). 이미 잡은 크기와 같으면 비우기만 한다.
+ * 메모리가 없거나 범위 밖이면 -1. */
+int acl_init(int max);
 /* 읽은 규칙 수를 돌려준다. 파일을 못 읽거나 형식이 틀리면 -1 이고, 그때는 이전에
  * 읽어 둔 규칙이 그대로 남는다. */
 int  acl_load(const char *path);
