@@ -10,8 +10,9 @@
 ztgate-hosts.timer 가 1분마다 부른다.
 
     1. acl.conf 의 목적지 칸에서 host=<이름> 을 모은다.
-    2. 이름마다 이 장비의 resolver(getaddrinfo, IPv4)로 푼다. /etc/hosts 와 systemd-resolved 의
-       분할 DNS 를 따른다. 한 이름에 TIMEOUT 초를 넘기면 실패로 본다.
+    2. 이름마다 이 장비의 resolver(getaddrinfo, A 와 AAAA)로 푼다. /etc/hosts 와 systemd-resolved 의
+       분할 DNS 를 따른다. 한 이름에 TIMEOUT 초를 넘기면 실패로 본다. IPv6 의 링크 로컬 주소는
+       터널 너머에서 닿을 수 없어 뺀다 (ADR 0018).
     3. 주소마다 마지막으로 본 시각을 state 에 적는다. 지난 --hold 초 안에 한 번이라도 나온 주소를
        모두 연다. 클라이언트가 캐시에 든 옛 주소나, 돌아가며 주는 다른 주소로 가도 막히지 않는다.
        풀이가 실패한 이름은 시각을 새로 적지 않으므로 마지막 주소가 hold 동안 남는다.
@@ -23,6 +24,7 @@ TTL 은 따르지 않는다. getaddrinfo 가 주지 않는다. 표준 라이브�
 """
 
 import argparse
+import ipaddress
 import json
 import os
 import re
@@ -56,8 +58,21 @@ def acl_names(path):
 
 
 def resolve(name):
-    infos = socket.getaddrinfo(name, None, socket.AF_INET, socket.SOCK_STREAM)
-    return sorted({i[4][0] for i in infos})
+    infos = socket.getaddrinfo(name, None, socket.AF_UNSPEC, socket.SOCK_STREAM)
+    addrs = set()
+    for family, _, _, _, sa in infos:
+        if family not in (socket.AF_INET, socket.AF_INET6):
+            continue
+        a = ipaddress.ip_address(sa[0].split("%", 1)[0])
+        if not a.is_link_local:
+            addrs.add(str(a))
+    return sorted(addrs, key=addr_key)
+
+
+def addr_key(a):
+    """IPv4 를 먼저, 그다음 IPv6, 각각 숫자 순서."""
+    ip = ipaddress.ip_address(a)
+    return ip.version, int(ip)
 
 
 def resolve_all(names):
@@ -121,7 +136,7 @@ def render(state, now, hold):
     lines = ["# ztgate_hosts.py: host= addresses seen in the last %ds (ADR 0016). Do not edit." % hold]
     for name in sorted(state):
         recent = sorted(state[name].items(), key=lambda kv: (-kv[1], kv[0]))[:MAX_ADDRS]
-        addrs = sorted((a for a, t in recent), key=socket.inet_aton)
+        addrs = sorted((a for a, t in recent), key=addr_key)
         if addrs:
             lines.append(" ".join([name] + addrs))
     return "\n".join(lines) + "\n"

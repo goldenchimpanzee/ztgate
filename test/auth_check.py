@@ -1063,7 +1063,8 @@ def host_tests(dev_path):
         with open(acl_path, "w") as f:
             f.write("10.0.0.0/24 host=LOCALHOST icmp any allow\n"
                     "10.0.0.0/24 host=gone.invalid icmp any allow\n"
-                    "10.0.0.0/24 host=old.invalid icmp any allow\n")
+                    "10.0.0.0/24 host=old.invalid icmp any allow\n"
+                    "any host=ip6-localhost icmp any allow\n")
         now = time.time()
         # gone.invalid: 5분 전에 본 주소 (hold 안). old.invalid: 20분 전 (hold 밖). 둘 다 지금은 풀리지 않는다.
         with open(state_path, "w") as f:
@@ -1079,7 +1080,10 @@ def host_tests(dev_path):
         p, log = run_tool()
         with open(hosts_path) as f:
             lines = [l for l in f.read().splitlines() if not l.startswith("#")]
-        expect("hosts tool: localhost resolved, lowercased", "localhost 127.0.0.1" in lines, True)
+        local = next((l.split()[1:] for l in lines if l.startswith("localhost ")), [])
+        expect("hosts tool: localhost resolved, lowercased, IPv4 first", local[:1], ["127.0.0.1"])
+        expect("hosts tool: ...its AAAA too if the resolver has one", set(local[1:]) <= {"::1"}, True)
+        expect("hosts tool: an AAAA-only name, read by the server", "ip6-localhost ::1" in lines, True)
         expect("hosts tool: a failed name keeps an address seen 5 min ago", "gone.invalid 10.60.0.1" in lines, True)
         expect("hosts tool: an address older than the hold is dropped", any(l.startswith("old.invalid") for l in lines), False)
         expect("hosts tool: failures make the exit code 1", p.returncode, 1)
