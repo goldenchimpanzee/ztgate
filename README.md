@@ -416,7 +416,7 @@ mcp/install.sh                 # 일반 계정으로 실행한다. 필요한 곳
 
 | 경로 | 내용 |
 |---|---|
-| `/etc/ztgate/server.env` | `PORT`, `TUN_IP`, `PREFIX`, `MTU`, `FORWARD_OUT`(서버 뒤로 내보낼 인터페이스, 기본 꺼짐), `SESSION_LIFETIME`(세션 키의 수명, 초, 기본 3600), `MAX_SESSIONS` / `MAX_DEVICES` / `MAX_RULES`(표의 크기, `-S` / `-D` / `-R`. 바꾸면 서버를 다시 띄워야 들고, `ztgate_ctl` 도 같은 값으로 목록이 찼는지 본다), `TCP_PORT`(TCP 로도 받기, `-t`), `WORKERS`(`-w`), `AUTH_RATE`(`-r`), `STATEFUL=1`(`-F`), `TUN6_PREFIX`(터널 안 IPv6 의 /64 ULA, `-6`. 패키지가 처음 설치할 때 무작위 값을 주석으로 적어 둔다. 켜면 서버의 tun 에 그 접두어의 `::1` 이 붙고, `FORWARD_OUT` 이 있으면 IPv6 전달과 NAT66 을 `table ip6 ztgate6` 에 넣는다), `PUBLIC_ADDRESS`(기기가 밖에서 서버에 닿는 이름, 쉼표로 넷까지. 있으면 등록 코드와 함께 초대 링크가 나온다) / `PUBLIC_PORT`(밖의 포트가 `PORT` 와 다를 때) |
+| `/etc/ztgate/server.env` | `PORT`, `TUN_IP`, `PREFIX`, `MTU`, `FORWARD_OUT`(서버 뒤로 내보낼 인터페이스, 기본 꺼짐), `SESSION_LIFETIME`(세션 키의 수명, 초, 기본 3600), `MAX_SESSIONS` / `MAX_DEVICES` / `MAX_RULES`(표의 크기, `-S` / `-D` / `-R`. 바꾸면 서버를 다시 띄워야 들고, `ztgate_ctl` 도 같은 값으로 목록이 찼는지 본다), `TCP_PORT`(TCP 로도 받기, `-t`), `WORKERS`(`-w`), `AUTH_RATE`(`-r`), `STATEFUL=1`(`-F`), `TUN6_PREFIX`(터널 안 IPv6 의 /64 ULA, `-6`. 패키지가 처음 설치할 때 무작위 값을 주석으로 적어 둔다. 켜면 서버의 tun 에 `TUN_IP` 에서 만든 주소(10.0.0.1 이면 `…::a00:1`)가 붙고, `FORWARD_OUT` 이 있으면 IPv6 전달과 NAT66 을 `table ip6 ztgate6` 에 넣는다), `PUBLIC_ADDRESS`(기기가 밖에서 서버에 닿는 이름, 쉼표로 넷까지. 있으면 등록 코드와 함께 초대 링크가 나온다) / `PUBLIC_PORT`(밖의 포트가 `PORT` 와 다를 때) |
 | `/etc/ztgate/devices.conf` | 기기 목록. 등록 코드로 온 기기를 서버가 직접 적는다 |
 | `/etc/ztgate/enroll.conf` | 등록 코드의 대기 목록 |
 | `/etc/ztgate/acl.conf` | 있으면 ACL이 켜진다 |
