@@ -1545,6 +1545,9 @@ static void udp_data6(int tun_fd, peer_t *peer, const uint8_t *ip, int n,
 	peer->rx_bytes += (uint64_t)n;
 	PEER_UNLOCK(peer);
 
+	/* 이 흐름의 답은 돌아올 때 들인다 (flow.h, -F). */
+	flow_outbound(ip, n);
+
 	LOG_VERBOSE("[udp->tun] %d bytes %s -> %s\n", n, ip_addr_str(&pk.src, sb), ip_addr_str(&pk.dst, db));
 	if (write(tun_fd, ip, n) < 0) {
 		perror("write tun");
@@ -1847,24 +1850,16 @@ static void tun_in(int32_t sock, uint8_t *packet, size_t cap, int n)
 	struct in_addr inner, from;
 	peer_t *peer;
 	uint8_t *ip;
+	int outside;	/* 터널 대역 밖에서 왔다 */
 
 	ip = packet + PKT_HDR_LEN;
 	if (n >= IPPKT_V6_HDR && IP_VERSION(ip) == 6) {
-		/* 목적지가 터널 대역 안이면 IPv4 짝으로 세션을 찾는다. 대역 밖에서 오는 것(ACL 이 연 내부망의
-		 * 답)은 -F 의 흐름 표가 아직 IPv6 를 모르므로, -F 일 때는 들이지 않는다. */
+		/* 목적지가 터널 대역 안이면 IPv4 짝으로 세션을 찾는다. */
 		if (!tun6_v4_of(ip + 24, &inner)) {
 			LOG_VERBOSE("[skip] IPv6 from the tun to outside the tunnel prefix (%d bytes)\n", n);
 			return;
 		}
-		if (!tun6_v4_of(ip + 8, &from)) {
-			if (flow_enabled()) {
-				LOG_LIMITED(LOG_DENY, "[deny] IPv6 from outside the tunnel to %s: the flow table (-F) does not track IPv6 yet\n",
-						ip_str(inner, ib));
-				STAT_INC(flow_dropped);
-				return;
-			}
-			from = inner;	/* 아래의 -F 검사를 건너뛴다 */
-		}
+		outside = !tun6_v4_of(ip + 8, &from) || tun_subnet_of(from).s_addr != tun_subnet_of(inner).s_addr;
 	}
 	else if (n < IP_MIN_HDR || IP_VERSION(ip) != 4) {
 		LOG_LIMITED(LOG_DROP, "[skip] non-IP (ver=%d, %d bytes)\n",
@@ -1874,6 +1869,7 @@ static void tun_in(int32_t sock, uint8_t *packet, size_t cap, int n)
 	else {
 		memcpy(&inner, ip + IP_DST_OFF, IP_ADDR_LEN);
 		memcpy(&from, ip + IP_SRC_OFF, IP_ADDR_LEN);
+		outside = tun_subnet_of(from).s_addr != tun_subnet_of(inner).s_addr;
 	}
 
 	TABLE_RDLOCK();
@@ -1886,8 +1882,7 @@ static void tun_in(int32_t sock, uint8_t *packet, size_t cap, int n)
 
 	/* 서버 쪽에서 먼저 클라이언트로 거는 연결은 들이지 않는다 (-F). 터널 대역 안에서 오는 것은 다른
 	 * 클라이언트가 보내 그쪽의 ACL 을 이미 지났거나, 서버 자신의 터널 주소다. */
-	if (flow_enabled() && tun_subnet_of(from).s_addr != tun_subnet_of(inner).s_addr &&
-			!flow_inbound_ok(ip, n)) {
+	if (flow_enabled() && outside && !flow_inbound_ok(ip, n)) {
 		TABLE_UNLOCK();
 		STAT_INC(flow_dropped);
 		LOG_LIMITED(LOG_DENY, "[deny] %s: not a reply to a flow the client opened (stateful, -F)\n", ip_str(inner, ib));

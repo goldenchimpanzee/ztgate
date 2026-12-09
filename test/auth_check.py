@@ -1371,6 +1371,89 @@ def flow_tests(path):
     return srv
 
 
+def udp6_packet(src, dst, sport, dport, payload):
+    """IPv6 + UDP 한 개. IPv6 의 UDP 는 체크섬이 있어야 받는 쪽 커널이 들인다 (RFC 8200 8.1)."""
+    length = 8 + len(payload)
+    pseudo = src + dst + struct.pack("!I3xB", length, 17)
+    udp = struct.pack("!HHHH", sport, dport, length, 0) + payload
+    udp = udp[:6] + struct.pack("!H", checksum(pseudo + udp) or 0xffff) + udp[8:]
+    return struct.pack("!IHBB16s16s", 0x60000000, length, 17, 64, src, dst) + udp
+
+
+def flow6_tests(path):
+    """-F 와 -6: IPv6 도 같은 흐름 표로 거른다. 시험 장비의 lo 에 fd00:77::1 을 붙여 '서버 뒤의 장비'로
+    쓴다. 서버의 tun 에 붙은 /64 경로로 기기의 IPv6 주소에 보내면 tun_in 을 지난다."""
+    outside_ip = "fd00:77::1"
+    me = tun6("10.0.0.3")
+    fd, acl_path = tempfile.mkstemp(prefix="acl.", suffix=".conf")
+    with os.fdopen(fd, "w") as f:
+        f.write("any fd00:77::/64 udp any allow\n")
+    subprocess.run(["ip", "-6", "addr", "add", outside_ip + "/128", "dev", "lo", "nodad"], check=True)
+    srv = Server(path, acl_path, opts=["-F", "-6", TUN6 + "/64"])
+    outside = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+    outside.bind((outside_ip, 7000))
+    outside.settimeout(2.0)
+    client6 = socket.inet_ntop(socket.AF_INET6, me)
+    try:
+        c = Client()
+        idx = session(c)
+        c.drain()
+
+        def dropped():
+            return srv.status()["counters"]["flow_dropped"]
+
+        before = dropped()
+        outside.sendto(b"unsolicited", (client6, 40000))
+        expect("stateful v6: a packet the client did not ask for is not delivered", describe(c.recv()), "no response")
+        expect("stateful v6: ...and it is counted", dropped() - before, 1)
+
+        c.send(data(idx, None, udp6_packet(me, socket.inet_pton(socket.AF_INET6, outside_ip), 40000, 7000, b"hello")))
+        try:
+            got, addr = outside.recvfrom(100)
+        except socket.timeout:
+            got, addr = None, None
+        expect("stateful v6: the client's packet reaches the outside host", (got, addr and addr[:2]),
+               (b"hello", (client6, 40000)))
+
+        outside.sendto(b"reply", (client6, 40000))
+        r = c.recv()
+        inner = r[2] if r and r[0] == DATA else b""
+        expect("stateful v6: the reply to that flow is delivered",
+               (inner[8:24], struct.unpack("!HH", inner[40:44]) if len(inner) >= 48 else None, inner[48:]),
+               (socket.inet_pton(socket.AF_INET6, outside_ip), (7000, 40000), b"reply"))
+
+        before = dropped()
+        outside.sendto(b"other port", (client6, 40001))
+        expect("stateful v6: another port is still closed", (describe(c.recv()), dropped() - before), ("no response", 1))
+
+        # ICMPv6 Packet Too Big 은 담긴 패킷(클라이언트가 보낸 것)으로 흐름을 찾는다. 막으면 경로 MTU 를 찾지 못한다.
+        raw = socket.socket(socket.AF_INET6, socket.SOCK_RAW, socket.IPPROTO_ICMPV6)
+        raw.bind((outside_ip, 0))
+
+        def ptb(to_v4):
+            quoted = udp6_packet(tun6(to_v4), socket.inet_pton(socket.AF_INET6, outside_ip), 40000, 7000, b"x" * 8)
+            raw.sendto(struct.pack("!BBHI", 2, 0, 0, 1280) + quoted, (socket.inet_ntop(socket.AF_INET6, tun6(to_v4)), 0))
+
+        c2 = Client()
+        session(c2, strict_dev=True)
+        c2.drain()
+        ptb("10.0.0.3")
+        r = c.recv()
+        expect("stateful v6: a Packet Too Big about the client's own flow is delivered",
+               bool(r and r[0] == DATA and r[2] and r[2][6] == 58 and r[2][40] == 2), True)
+        before = dropped()
+        ptb("10.0.0.4")
+        expect("stateful v6: the same error about another client's address is not",
+               (describe(c2.recv()), dropped() - before), ("no response", 1))
+        raw.close()
+    finally:
+        outside.close()
+        srv.stop()
+        subprocess.run(["ip", "-6", "addr", "del", outside_ip + "/128", "dev", "lo"])
+        os.unlink(acl_path)
+    return srv
+
+
 def tag_tests(path):
     """기기 태그(tag=)로 ACL 규칙의 주인을 고르는가. 태그가 맞지 않으면 그 규칙을 건너뛰고 다음
     규칙을 본다 (출발지 주소와 같다). 경로도 그 기기의 태그로 뽑는다."""
@@ -2964,6 +3047,7 @@ def main():
         logs.append(dns_tests(path).text())
         logs.append(tag_tests(path).text())
         logs.append(flow_tests(path).text())
+        logs.append(flow6_tests(path).text())
         logs.append(tcp_tests(path).text())
         logs.append(tcp_fd_tests(path).text())
         logs.append(rate_limit_tests(path).text())

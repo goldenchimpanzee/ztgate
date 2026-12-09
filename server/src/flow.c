@@ -4,13 +4,16 @@
 
 #include "common.h"
 #include "proto.h"
+#include "ippkt.h"
 #include "flow.h"
 
-/* 흐름 하나. 클라이언트 쪽(c)과 상대 쪽(r)으로 적는다. ICMP echo 는 id 를 두 포트 자리에 둔다. */
+/* 흐름 하나. 클라이언트 쪽(c)과 상대 쪽(r)으로 적는다. ICMP echo 는 id 를 두 포트 자리에 둔다.
+ * 주소는 IPv4 면 앞 4바이트만 쓰고 나머지는 0 이다. */
 typedef struct flow {
-	uint32_t c_ip, r_ip;
+	uint8_t c_ip[16], r_ip[16];
 	uint16_t c_port, r_port;
 	uint8_t proto;
+	uint8_t family;		/* 4 / 6 */
 	uint8_t used;
 	time_t seen;		/* CLOCK_MONOTONIC 초 */
 } flow_t;
@@ -33,7 +36,7 @@ static int count;
 
 static time_t ttl(uint8_t proto)
 {
-	return proto == 6 ? TCP_TTL : proto == 17 ? UDP_TTL : ICMP_TTL;
+	return proto == IPPROTO_NUM_TCP ? TCP_TTL : proto == IPPROTO_NUM_UDP ? UDP_TTL : ICMP_TTL;
 }
 
 void flow_enable(void)
@@ -56,62 +59,69 @@ int flow_count(void)
 	return __atomic_load_n(&count, __ATOMIC_RELAXED);
 }
 
-/* 패킷의 흐름 열쇠. src_is_client 면 출발지가 클라이언트 쪽이다. 열쇠를 뽑을 수 없으면(짧다,
- * 조각의 뒷부분) 0. */
+/* 패킷의 흐름 열쇠. src_is_client 면 출발지가 클라이언트 쪽이다. 열쇠를 뽑을 수 없으면 0: 읽을 수
+ * 없다, IPv6 확장 헤더를 끝까지 따라가지 못했다, 조각이다(첫 조각도 — 뒷조각과 짝을 지을 수 없다),
+ * 포트가 패킷 안에 없다, echo 가 아닌 ICMP 다. */
 static int key(const uint8_t *ip, int len, int src_is_client, flow_t *k)
 {
-	int ihl = IP_IHL(ip);
-	uint32_t src, dst;
 	uint16_t sp = 0, dp = 0;
-	uint8_t proto = ip[IP_PROTO_OFF];
+	ip_pkt_t p;
 
-	if (len < IP_MIN_HDR || ihl < IP_MIN_HDR || len < ihl || ((ip[6] & 0x1f) | ip[7]) != 0) {
+	if (len <= 0 || ip_parse(ip, (size_t)len, &p) < 0 || !p.complete || p.frag) {
 		return 0;
 	}
-	memcpy(&src, ip + IP_SRC_OFF, 4);
-	memcpy(&dst, ip + IP_DST_OFF, 4);
 
-	if (proto == 6 || proto == 17) {
-		if (len < ihl + 4) {
+	if (p.proto == IPPROTO_NUM_TCP || p.proto == IPPROTO_NUM_UDP) {
+		if (!p.has_ports) {
 			return 0;
 		}
-		sp = (uint16_t)(ip[ihl] << 8 | ip[ihl + 1]);
-		dp = (uint16_t)(ip[ihl + 2] << 8 | ip[ihl + 3]);
+		sp = p.sport;
+		dp = p.dport;
 	}
-	else if (proto == 1) {
+	else if (p.proto == IPPROTO_NUM_ICMP || p.proto == IPPROTO_NUM_ICMPV6) {
 		/* echo 와 그 답만 흐름으로 친다. 둘은 id(4..5 바이트)가 같다. */
-		if (len < ihl + 8 || (ip[ihl] != 8 && ip[ihl] != 0)) {
+		const uint8_t req = p.proto == IPPROTO_NUM_ICMP ? 8 : 128;
+		const uint8_t rep = p.proto == IPPROTO_NUM_ICMP ? 0 : 129;
+
+		if (!p.has_icmp || (p.icmp_type != req && p.icmp_type != rep) || p.l4_off + 8 > len) {
 			return 0;
 		}
-		sp = dp = (uint16_t)(ip[ihl + 4] << 8 | ip[ihl + 5]);
+		sp = dp = (uint16_t)(ip[p.l4_off + 4] << 8 | ip[p.l4_off + 5]);
 	}
 
 	memset(k, 0, sizeof(*k));
-	k->proto = proto;
+	k->proto = p.proto;
+	k->family = p.version;
 	if (src_is_client) {
-		k->c_ip = src; k->r_ip = dst; k->c_port = sp; k->r_port = dp;
+		memcpy(k->c_ip, p.src.a, 16); memcpy(k->r_ip, p.dst.a, 16); k->c_port = sp; k->r_port = dp;
 	}
 	else {
-		k->c_ip = dst; k->r_ip = src; k->c_port = dp; k->r_port = sp;
+		memcpy(k->c_ip, p.dst.a, 16); memcpy(k->r_ip, p.src.a, 16); k->c_port = dp; k->r_port = sp;
 	}
 	return 1;
 }
 
+/* FNV-1a 로 열쇠의 바이트를 섞는다. 버킷은 해시의 아래 비트다. */
 static uint32_t bucket_of(const flow_t *k)
 {
-	uint32_t h = k->c_ip * 2654435761u;
+	uint32_t h = 2166136261u;
+	int i;
 
-	h ^= k->r_ip * 2246822519u;
-	h ^= ((uint32_t)k->c_port << 16 | k->r_port) * 3266489917u;
-	h ^= k->proto * 668265263u;
+	for (i = 0; i < 16; i++) {
+		h = (h ^ k->c_ip[i]) * 16777619u;
+		h = (h ^ k->r_ip[i]) * 16777619u;
+	}
+	h = (h ^ (uint32_t)k->c_port) * 16777619u;
+	h = (h ^ (uint32_t)k->r_port) * 16777619u;
+	h = (h ^ (uint32_t)k->proto << 8 ^ k->family) * 16777619u;
 	h ^= h >> 15;
 	return h & (BUCKETS - 1);
 }
 
 static int same(const flow_t *a, const flow_t *b)
 {
-	return a->c_ip == b->c_ip && a->r_ip == b->r_ip && a->c_port == b->c_port &&
-		a->r_port == b->r_port && a->proto == b->proto;
+	return a->family == b->family && memcmp(a->c_ip, b->c_ip, 16) == 0 && memcmp(a->r_ip, b->r_ip, 16) == 0 &&
+		a->c_port == b->c_port && a->r_port == b->r_port && a->proto == b->proto;
 }
 
 void flow_outbound(const uint8_t *ip, int len)
@@ -177,40 +187,69 @@ static int lookup(const flow_t *k)
 	return ok;
 }
 
+/* ICMP / ICMPv6 의 오류인가. 그 안에는 원래 패킷의 앞부분이 담긴다. */
+static int icmp_error(const ip_pkt_t *p)
+{
+	if (!p->has_icmp) {
+		return 0;
+	}
+	if (p->proto == IPPROTO_NUM_ICMP) {
+		return p->icmp_type == 3 || p->icmp_type == 11 || p->icmp_type == 12;
+	}
+	return p->proto == IPPROTO_NUM_ICMPV6 && p->icmp_type >= 1 && p->icmp_type <= 4;
+}
+
 int flow_inbound_ok(const uint8_t *ip, int len)
 {
+	uint8_t copy[256];
+	const uint8_t *inner;
+	ip_pkt_t p;
 	flow_t k;
-	int ihl;
+	int n;
 
 	if (!enabled) {
 		return 1;
 	}
-	if (len < IP_MIN_HDR) {
+	if (len <= 0 || ip_parse(ip, (size_t)len, &p) < 0) {
 		return 0;
 	}
-	ihl = IP_IHL(ip);
 
-	/* ICMP 오류: 안에 담긴 원래 패킷은 클라이언트가 보낸 것이다 (출발지가 클라이언트). */
-	if (ip[IP_PROTO_OFF] == 1 && len >= ihl + 8 + IP_MIN_HDR &&
-			(ip[ihl] == 3 || ip[ihl] == 11 || ip[ihl] == 12)) {
-		const uint8_t *inner = ip + ihl + 8;
-		int inner_len = len - ihl - 8;
-		int inner_ihl = IP_IHL(inner);
+	if (!icmp_error(&p)) {
+		return key(ip, len, 0, &k) && lookup(&k);
+	}
 
-		/* 담긴 패킷은 앞부분만 있다. 포트까지(8바이트) 있으면 된다 — key 가 길이를 본다.
-		 * 담긴 패킷을 보낸 클라이언트가 이 오류를 받는 쪽이어야 한다. 아니면 다른 클라이언트의
-		 * 흐름을 담아 아무 클라이언트에게나 ICMP 를 들여보낼 수 있다. */
-		if (inner_ihl >= IP_MIN_HDR && inner_len >= inner_ihl + 8 &&
-				memcmp(inner + IP_SRC_OFF, ip + IP_DST_OFF, IP_ADDR_LEN) == 0) {
-			uint8_t copy[60 + 8];
-			int n = inner_ihl + 8;
+	/* ICMP 오류: 안에 담긴 원래 패킷은 클라이언트가 보낸 것이다 (출발지가 클라이언트). 담긴 패킷을
+	 * 보낸 클라이언트가 이 오류를 받는 쪽이어야 한다. 아니면 다른 클라이언트의 흐름을 담아 아무
+	 * 클라이언트에게나 ICMP 를 들여보낼 수 있다. */
+	if (p.l4_off < 0 || p.l4_off + 8 >= len) {
+		return 0;
+	}
+	inner = ip + p.l4_off + 8;
+	n = len - p.l4_off - 8;
+	if (n > (int)sizeof(copy)) {
+		n = (int)sizeof(copy);
+	}
+	memcpy(copy, inner, (size_t)n);
 
-			memcpy(copy, inner, (size_t)n);
-			/* 조각 표시는 담긴 그대로 둔다. key 는 첫 조각만 받는다. */
-			return key(copy, n, 1, &k) && lookup(&k);
+	/* 담긴 패킷은 앞부분만 있다. 길이 칸을 가진 만큼으로 고쳐 읽는다 — 포트까지(상위 머리 8바이트)
+	 * 있으면 된다. 조각 표시는 담긴 그대로 둔다. key 는 조각이 아닌 것만 받는다. */
+	if (n >= IPPKT_V4_HDR && copy[0] >> 4 == 4 && p.version == 4) {
+		copy[2] = (uint8_t)(n >> 8);
+		copy[3] = (uint8_t)n;
+		if (memcmp(copy + 12, ip + 16, 4) != 0) {
+			return 0;
 		}
+	}
+	else if (n >= IPPKT_V6_HDR && copy[0] >> 4 == 6 && p.version == 6) {
+		copy[4] = (uint8_t)((n - IPPKT_V6_HDR) >> 8);
+		copy[5] = (uint8_t)(n - IPPKT_V6_HDR);
+		if (memcmp(copy + 8, ip + 24, 16) != 0) {
+			return 0;
+		}
+	}
+	else {
 		return 0;
 	}
 
-	return key(ip, len, 0, &k) && lookup(&k);
+	return key(copy, n, 1, &k) && lookup(&k);
 }
