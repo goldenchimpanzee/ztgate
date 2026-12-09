@@ -32,6 +32,11 @@ const ACL_FILE = `${ETC}/acl.conf`;
 const ACL_HOSTS_FILE = `${ETC}/acl-hosts`;	/* host= 이름의 주소. ztgate_hosts.py 가 쓴다 (ADR 0016) */
 const ENROLL_FILE = `${ETC}/enroll.conf`;
 const ENV_FILE = `${ETC}/server.env`;
+/* 서버 키 회전 (docs/decisions/0013-server-key-rotation.md). 다음 키와 서버가 쓰는 기록 파일 (server/include/rotate.h). */
+const KEY_FILE = `${ETC}/server.key`;
+const NEXT_KEY_FILE = `${KEY_FILE}.next`;
+const OLD_KEY_FILE = `${KEY_FILE}.old`;
+const ROTATE_FILE = `${DEVICE_FILE}.next`;
 const LOCK_FILE = `${ETC}/.ztgate.lock`;	/* server/src/enroll.c 의 config_lock 과 같은 파일 */
 const ACL_APPLIED = '/run/ztgate/acl.applied';
 const STATUS_SOCK = '/run/ztgate/status.sock';
@@ -39,7 +44,7 @@ const SERVER_BIN = '/opt/ztgate/server/bin/vpn_server';
 const AUTH_CHECK = '/opt/ztgate/test/auth_check.py';
 const AUDIT_FILE = '/var/log/ztgate/audit.log';
 const AUDIT_EVENTS = ['session_open', 'session_close', 'auth_denied', 'access', 'reload', 'enrolled', 'login', 'logout',
-	'admin', 'deploy'];
+	'admin', 'deploy', 'rotate'];
 
 /* 감사 로그는 계속 자란다. 통째로 읽지 않고 끝에서 이만큼만 본다. */
 const AUDIT_TAIL_BYTES = 4 * 1024 * 1024;
@@ -1081,6 +1086,91 @@ function reloadAfterWrite() {
 	}
 }
 
+/* ---- 서버 키 회전 ------------------------------------------------------------ */
+
+/* 키 파일의 공개키 (vpn_server genkey 의 둘째 칸). 파일이 없으면 null. */
+function keyPub(path) {
+	let text;
+
+	try {
+		text = readOwned(path, 'utf8');
+	} catch (e) {
+		if (e.code === 'ENOENT') {
+			return null;
+		}
+		throw e;
+	}
+	const f = text.trim().split(/\s+/);
+	if (f.length < 2 || !/^[0-9a-fA-F]{128}$/.test(f[1])) {
+		fail(`${path} is malformed`);
+	}
+
+	return f[1].toLowerCase();
+}
+
+/* 서버가 쓰는 기록 파일: 첫 줄 "next <공개키>", 그다음 "<id> <공개키>". 없으면 null. */
+function readRotation() {
+	let text;
+	let head = null;
+	const entries = new Map();
+
+	try {
+		text = readOwned(ROTATE_FILE, 'utf8');
+	} catch (e) {
+		if (e.code === 'ENOENT') {
+			return null;
+		}
+		throw e;
+	}
+	for (const raw of text.split('\n')) {
+		const tok = raw.split('#')[0].trim().split(/\s+/).filter(Boolean);
+
+		if (tok.length === 0) {
+			continue;
+		}
+		if (tok.length !== 2) {
+			fail(`${ROTATE_FILE} is malformed`);
+		}
+		if (head === null) {
+			if (tok[0] !== 'next' || !/^[0-9a-fA-F]{128}$/.test(tok[1])) {
+				fail(`${ROTATE_FILE} is malformed`);
+			}
+			head = tok[1].toLowerCase();
+		} else if (/^[0-9a-fA-F]{32}$/.test(tok[0]) && /^[0-9a-fA-F]{128}$/.test(tok[1])) {
+			entries.set(tok[0].toLowerCase(), tok[1].toLowerCase());
+		} else {
+			fail(`${ROTATE_FILE} is malformed`);
+		}
+	}
+
+	return head === null ? null : { head, entries };
+}
+
+/* rotating: 다음 키가 있다. switched: 끝냈는데(다음 키가 지금 키가 됐다) 기록을 기기 목록에 아직 합치지 않았다.
+ * idle: 회전 중이 아니다. moved 는 지금 회전에서 새 공개키를 올린 기기다. */
+function rotationState() {
+	const cur = keyPub(KEY_FILE);
+	const next = keyPub(NEXT_KEY_FILE);
+	const rec = readRotation();
+	const phase = next !== null ? 'rotating' : (rec !== null && rec.head === cur ? 'switched' : 'idle');
+	const moved = rec !== null && ((phase === 'rotating' && rec.head === next) || phase === 'switched') ? rec.entries : new Map();
+	const devices = readDevices().filter((d) => d.key.startsWith('p256:'));
+	const pending = devices.filter((d) => !moved.has(d.id))
+		.map((d) => ({ id: d.id, label: d.label, tunnel_ip: d.tunnel_ip, connector: (d.connector || []).length > 0 }));
+
+	return { phase, cur, next, moved, devices, pending };
+}
+
+function rotationReport(s) {
+	return {
+		phase: s.phase,
+		public_key_devices: s.devices.length,
+		moved: s.devices.length - s.pending.length,
+		not_moved: s.pending.slice(0, 200),
+		old_key_kept: fs.existsSync(OLD_KEY_FILE),
+	};
+}
+
 /* ---- 명령 ------------------------------------------------------------------ */
 
 /* 기기 목록과 등록 대기 목록은 서버도 고친다 (등록 코드로 기기가 올라올 때). 읽고 → 고치고 →
@@ -1098,7 +1188,7 @@ const LOCKED_COMMANDS = new Set(['device_add', 'device_update', 'device_remove',
  * 다음 동기화가 덮어 버리고, 그 사이에는 서버마다 판정이 다르다. */
 const SYNC_MARK = `${ETC}/.sync-primary`;
 const SYNCED_COMMANDS = new Set(['device_add', 'device_update', 'device_remove', 'enroll_create', 'enroll_revoke',
-	'acl_set', 'acl_clear']);
+	'acl_set', 'acl_clear', 'serverkey_rotate_begin', 'serverkey_rotate_finish', 'serverkey_rotate_abort']);
 
 function syncPrimary() {
 	try {
@@ -1112,7 +1202,7 @@ function syncPrimary() {
  * 재시작은 멀쩡한 판을 되돌리게 하고, 되돌리는 중의 멈춤은 그 검사를 떨어뜨린다. 표지는 그 작업의 유닛이 아직
  * 돌고 있을 때만 믿는다 — 죽은 작업이 남긴 표지는 아무것도 막지 않는다. */
 const DEPLOY_WINDOW = '/run/ztgate-deploy/window';
-const DEPLOY_COMMANDS = new Set(['start', 'stop', 'restart', 'auth_check']);
+const DEPLOY_COMMANDS = new Set(['start', 'stop', 'restart', 'auth_check', 'serverkey_rotate_finish']);
 
 function deployWindow() {
 	let job;
@@ -1537,6 +1627,119 @@ const COMMANDS = {
 		return COMMANDS.acl_get();
 	},
 
+	/* 서버 키 회전 (ADR 0013). 공개키 기기(p256:)는 붙어 있는 동안 keepalive 마다 새 키를 받아 옮기고, 끝내면
+	 * 모두 다음 키로 넘어간다. 공유 키 기기는 서버 키와 상관이 없다. */
+	serverkey_rotate_status() {
+		return rotationReport(rotationState());
+	},
+
+	serverkey_rotate_begin() {
+		const s = rotationState();
+
+		if (s.phase === 'rotating') {
+			fail('a rotation is already in progress; finish or abort it');
+		}
+		if (s.phase === 'switched') {
+			fail('the last rotation is not merged into the device list yet; run serverkey_rotate_finish');
+		}
+		if (s.cur === null) {
+			fail(`no server key at ${KEY_FILE}`);
+		}
+		/* 지난 회전의 기록이면 지운다. 서버는 첫 줄이 맞지 않는 기록을 쓰지 않지만, 남아 있으면 새 다음 키와도
+		 * 맞지 않아 회전을 시작하지 못한다. */
+		fs.rmSync(ROTATE_FILE, { force: true });
+		const r = run(SERVER_BIN, ['genkey', NEXT_KEY_FILE]);
+		if (r.status !== 0) {
+			fail(`cannot make the next key: ${(r.stderr || '').trim()}`);
+		}
+		const owner = serverAccount();
+		const fd = openOwned(NEXT_KEY_FILE, O_RDONLY);
+		try {
+			if (owner) {
+				fs.fchownSync(fd, owner.uid, owner.gid);
+			}
+		} finally {
+			fs.closeSync(fd);
+		}
+
+		const rl = reloadAfterWrite();
+		const rec = readRotation();
+		if (rl.reloaded && (rec === null || rec.head !== keyPub(NEXT_KEY_FILE))) {
+			fail('the server did not start the rotation (see its log); serverkey_rotate_abort removes the next key');
+		}
+
+		return {
+			...rotationReport(rotationState()),
+			...rl,
+			note: 'connected public-key devices move at their next keepalive (within 10s); others when they next connect. Finish once not_moved is empty or only lists devices that may enroll again.',
+		};
+	},
+
+	serverkey_rotate_abort() {
+		if (rotationState().phase !== 'rotating') {
+			fail('no rotation in progress');
+		}
+		fs.rmSync(NEXT_KEY_FILE, { force: true });
+		fs.rmSync(ROTATE_FILE, { force: true });
+
+		return { ...rotationReport(rotationState()), ...reloadAfterWrite() };
+	},
+
+	/* 서버를 멈추고 키를 바꾸고(되돌릴 수 없는 한 점), 기록을 기기 목록에 합치고, 띄운다. 도중에 끊기면 다시
+	 * 부르면 된다: 키를 바꾼 뒤라면 서버는 뜰 때 기록으로 공개키를 덮고, 여기서는 합치기를 마저 한다. */
+	serverkey_rotate_finish(req) {
+		const s = rotationState();
+		const running = unit().running;
+		let restarted = false;
+
+		if (s.phase === 'idle') {
+			fail('no rotation to finish');
+		}
+		if (s.phase === 'rotating') {
+			const connectors = s.pending.filter((d) => d.connector);
+
+			if (connectors.length > 0 && req.force !== true) {
+				fail(`connectors that have not moved would lose their networks: ${connectors.map((d) => d.label || d.id).join(', ')}; wait for them to connect, or pass force`);
+			}
+			if (running) {
+				systemctl('stop');
+			}
+			if (fs.existsSync(KEY_FILE)) {
+				fs.renameSync(KEY_FILE, OLD_KEY_FILE);
+			}
+			fs.renameSync(NEXT_KEY_FILE, KEY_FILE);
+		}
+
+		withConfigLock(() => {
+			const devices = readDevices();
+
+			for (const d of devices) {
+				if (d.key.startsWith('p256:') && s.moved.has(d.id)) {
+					d.key = `p256:${s.moved.get(d.id)}`;
+				}
+			}
+			writeDevices(devices);
+			fs.rmSync(ROTATE_FILE, { force: true });
+		});
+
+		let rl = {};
+		if (s.phase === 'rotating' && running) {
+			systemctl('start');
+			restarted = true;
+		} else if (s.phase === 'switched') {
+			rl = reloadAfterWrite();
+		}
+
+		return {
+			finished: true,
+			restarted,
+			moved: s.devices.length - s.pending.length,
+			not_moved: s.pending.slice(0, 200),
+			...rl,
+			note: `devices in not_moved must enroll again. ${OLD_KEY_FILE} is kept; delete it once the devices have reconnected (whoever holds it can pose as the server to devices that have not).`,
+		};
+	},
+
 	/* auth_check.py 는 자기 서버를 따로 띄워 tun 에 10.0.0.1/24 를 붙인다. 운영 서버와
 	 * 같은 대역이라 둘이 함께 돌 수 없다. */
 	auth_check() {
@@ -1559,7 +1762,8 @@ const COMMANDS = {
  * 알려 준 사람(웹 콘솔에 로그인한 이름, mcp)이고, sudo 로 부른 계정은 via 로 함께 남긴다. 서버가 같은
  * 파일에 O_APPEND 로 쓰므로 한 줄씩 덧붙이는 것끼리 섞이지 않는다. */
 const MUTATING = new Set(['start', 'stop', 'restart', 'reload', 'device_add', 'device_update', 'device_remove',
-	'enroll_create', 'enroll_revoke', 'acl_set', 'acl_clear']);
+	'enroll_create', 'enroll_revoke', 'acl_set', 'acl_clear', 'serverkey_rotate_begin', 'serverkey_rotate_finish',
+	'serverkey_rotate_abort']);
 
 function auditAdmin(req, out) {
 	const e = {

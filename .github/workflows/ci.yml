@@ -319,6 +319,23 @@ jobs:
           echo primary.example | sudo tee /etc/ztgate/.sync-primary > /dev/null
           echo '{"cmd":"acl_clear"}' | sudo /usr/sbin/ztgate_ctl | python3 -c 'import json,sys; r=json.load(sys.stdin); assert not r["ok"] and "primary.example" in r["error"], r'
           sudo rm /etc/ztgate/.sync-primary
+          # 서버 키 회전 (ADR 0013): 시작하면 서버가 기록 파일을 만들고, 취소하면 다음 키가 사라지고, 끝내면 키가
+          # 바뀌고 서버가 다시 뜬다. 예전 키는 server.key.old 로 남는다.
+          ctl() { echo "$1" | sudo /usr/sbin/ztgate_ctl; }
+          ctl '{"cmd":"serverkey_rotate_begin"}' | python3 -c 'import json,sys; r=json.load(sys.stdin); assert r["ok"] and r["phase"] == "rotating" and r["reloaded"], r'
+          sudo head -c 5 /etc/ztgate/devices.conf.next | grep -qx 'next '
+          [ "$(sudo stat -c %U:%a /etc/ztgate/server.key.next)" = ztgate:600 ]
+          ctl '{"cmd":"serverkey_rotate_begin"}' | python3 -c 'import json,sys; r=json.load(sys.stdin); assert not r["ok"] and "already" in r["error"], r'
+          ctl '{"cmd":"serverkey_rotate_abort"}' | python3 -c 'import json,sys; r=json.load(sys.stdin); assert r["ok"] and r["phase"] == "idle", r'
+          sudo test ! -e /etc/ztgate/server.key.next
+          ctl '{"cmd":"serverkey_rotate_begin"}' > /dev/null
+          ctl '{"cmd":"serverkey_rotate_finish"}' | python3 -c 'import json,sys; r=json.load(sys.stdin); assert r["ok"] and r["finished"] and r["restarted"], r'
+          systemctl is-active ztgate
+          [ "$(sudo sha256sum /etc/ztgate/server.key | cut -d' ' -f1)" != "$(echo "$key" | cut -d' ' -f1)" ]
+          [ "$(sudo stat -c %U:%a /etc/ztgate/server.key)" = ztgate:600 ]
+          sudo test -e /etc/ztgate/server.key.old -a ! -e /etc/ztgate/devices.conf.next
+          ctl '{"cmd":"serverkey_rotate_status"}' | python3 -c 'import json,sys; r=json.load(sys.stdin); assert r["ok"] and r["phase"] == "idle" and r["old_key_kept"], r'
+          key=$(sudo sha256sum /etc/ztgate/server.key)
           test -x /usr/sbin/ztgate-sync && systemctl cat ztgate-sync.path > /dev/null
           sudo apt-get install -y -qq --reinstall ./out/ztgate-server_*.deb > /dev/null
           systemctl is-active ztgate

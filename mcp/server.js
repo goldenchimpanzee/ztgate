@@ -140,7 +140,7 @@ server.registerTool('audit_log', {
 	description: 'Read the audit log, oldest first: one JSON event per thing that happened. session_open (device, tunnel ip, endpoint, posture), session_close (reason: expired / posture / device_removed / key_changed (the key of the device was changed; the client was asked to re-handshake) / readdressed (the tunnel address of the device was changed; the client was asked to re-handshake) / replaced / evicted / closed (the client said it was leaving) / shutdown (the server stopped) / rekey (the session key reached its lifetime and the client was asked to re-handshake), with packet and byte counts), auth_denied (reason: unknown_device / bad_auth / posture), access (the first packet a session sends to each destination: dst, proto, dport, allow or deny and why), reload, enrolled (a device registered itself with an enrollment code), login / logout (a user token on a session), admin (a change made through this MCP, the web console or ztgate_ctl: who, which command, ok or the error), deploy (the end of a deploy or rollback job: outcome, from and to commit). Use it to answer "who connected, what did they reach, why were they refused, who changed what". Unlike server_logs it is per event rather than per packet and it survives server restarts.',
 	inputSchema: {
 		lines: z.number().int().min(1).max(500).optional().describe('how many events to return (default 50)'),
-		event: z.enum(['session_open', 'session_close', 'auth_denied', 'access', 'reload', 'enrolled', 'login', 'logout', 'admin', 'deploy']).optional().describe('only this kind of event'),
+		event: z.enum(['session_open', 'session_close', 'auth_denied', 'access', 'reload', 'enrolled', 'login', 'logout', 'admin', 'deploy', 'rotate']).optional().describe('only this kind of event'),
 		device: deviceId.optional().describe('only events of this device (32 hex digits)'),
 		since_seconds: z.number().int().min(1).max(2592000).optional().describe('only events from the last N seconds'),
 	},
@@ -245,6 +245,34 @@ server.registerTool('acl_clear', {
 	inputSchema: {},
 	annotations: DISRUPT,
 }, () => call('acl_clear'));
+
+/* ---- 서버 키 회전 (ADR 0013) -------------------------------------------------- */
+
+server.registerTool('serverkey_rotate_status', {
+	description: 'Where a server key rotation stands: phase (idle, rotating, switched), how many public-key devices exist and how many have moved to the next key, and which have not (connector marks app connectors).',
+	inputSchema: {},
+	annotations: READ,
+}, () => call('serverkey_rotate_status'));
+
+server.registerTool('serverkey_rotate_begin', {
+	description: 'Start rotating the server key without re-enrolling devices: makes the next key and has the server announce it. Connected public-key devices (protocol v12 clients) make a new key pair and move within about 10 seconds; others move when they next connect. Shared-key devices are not affected. Sessions are not dropped.',
+	inputSchema: {},
+	annotations: WRITE,
+}, () => call('serverkey_rotate_begin'));
+
+server.registerTool('serverkey_rotate_finish', {
+	description: 'Switch to the next server key: stops the server, makes the next key the server key (keeping the old one as server.key.old), writes the moved devices\' new public keys into the device list and starts the server. Every session re-handshakes once. Devices listed in not_moved must enroll again. Refused while an app connector has not moved, unless force.',
+	inputSchema: {
+		force: z.boolean().optional().describe('finish even though some app connectors have not moved (their networks become unreachable until they enroll again)'),
+	},
+	annotations: DISRUPT,
+}, (a) => call('serverkey_rotate_finish', a));
+
+server.registerTool('serverkey_rotate_abort', {
+	description: 'Cancel a server key rotation that has not been finished: removes the next key and the record of moved devices. Devices keep using the current key.',
+	inputSchema: {},
+	annotations: WRITE,
+}, () => call('serverkey_rotate_abort'));
 
 /* ---- 검사 ------------------------------------------------------------------ */
 
