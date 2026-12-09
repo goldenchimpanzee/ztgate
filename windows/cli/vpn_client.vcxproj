@@ -118,6 +118,7 @@
     <ClCompile Include="..\core\preset.c" />
     <ClCompile Include="..\..\lib\common\src\proto.c" />
     <ClCompile Include="..\..\lib\common\src\secure.c" />
+    <ClCompile Include="..\..\lib\common\src\ippkt.c" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="..\core\tunnel.h" />

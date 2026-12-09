@@ -20,6 +20,7 @@
 #include "peer.h"
 #include "acl.h"
 #include "crypt.h"
+#include "ippkt.h"
 #include "secure.h"
 #include "device.h"
 #include "status.h"
@@ -1917,7 +1918,7 @@ int main(int argc, char *argv[])
 	/* 서버를 띄우지 않고 암호 도구만 확인한다. Windows 클라이언트의
 	 * `vpn_client selftest` 와 같은 벡터를 쓴다. */
 	if (argc == 2 && strcmp(argv[1], "selftest") == 0) {
-		return crypt_selftest();
+		return crypt_selftest() | ip_selftest();
 	}
 
 	/* 서버를 띄우지 않고 토큰 하나를 IdP 설정에 대 본다. IdP 를 새로 붙일 때 "이 IdP 가

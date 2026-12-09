@@ -3,7 +3,7 @@
  *   clang -fsanitize=fuzzer,address,undefined ...   libFuzzer 로 (CI 의 fuzz 작업)
  *   gcc -DFUZZ_STANDALONE -fsanitize=address ...    파일들을 한 번씩 돌린다 (재현용)
  *
- * 대상: 헤더 / 데이터 / 포스처 / 터널 설정 디코더, JSON 파서와 꺼내 쓰는 함수, devices.conf 와
+ * 대상: 헤더 / 데이터 / 포스처 / 터널 설정 디코더, 터널 안 IP 패킷(ip_parse), JSON 파서와 꺼내 쓰는 함수, devices.conf 와
  * acl.conf 한 줄. 서버가 인증 전에 읽는 것과 관리자가 고친 파일을 다시 읽는 것이다. */
 #include <stddef.h>
 #include <stdint.h>
@@ -17,6 +17,7 @@
 #include "policy.h"
 #include "device.h"
 #include "acl.h"
+#include "ippkt.h"
 
 #define TOKENS 128
 
@@ -92,7 +93,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 	const uint8_t *in = data + 1;
 	size_t n = size - 1;
 
-	switch (data[0] % 6) {
+	switch (data[0] % 7) {
 	case 0:
 		msg_decode(in, n, &h);
 		break;
@@ -105,6 +106,20 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 	case 3:
 		net_config_decode(in, n, &c);
 		break;
+	case 5: {
+		/* 클라이언트가 보낸 터널 안 패킷. 결과를 다시 써 보아 읽은 범위 밖을 가리키지 않는지도 본다. */
+		ip_pkt_t pk;
+		char a[IPPKT_ADDR_STRLEN];
+
+		if (ip_parse(in, n, &pk) == 0) {
+			if (pk.l4_off >= 0 && (size_t)pk.l4_off > n) {
+				abort();
+			}
+			ip_addr_str(&pk.src, a);
+			ip_prefix_match(&pk.src, &pk.dst, pk.proto);
+		}
+		break;
+	}
 	case 4:
 		/* 파서는 길이를 받지만, NUL 로 끝나지 않는 버퍼에서 더 읽지 않는지도 본다 */
 		s = malloc(n ? n : 1);
