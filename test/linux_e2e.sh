@@ -358,8 +358,8 @@ check "connector: the server reads connector=198.51.100.0/24" \
 	wait_for 3 log_has "$SLOG" "connector: 198.51.100.0/24"
 
 check "connector: before it connects, its network is unreachable" ping_fails "$RESOURCE"
-check "connector: the server says the connector is not connected" \
-	log_has "$SLOG" "[drop] connector $CON_ID is not connected"
+check "connector: the server says no connector for that network is connected" \
+	log_has "$SLOG" "-> $RESOURCE: no connector for that network is connected"
 
 # 클라이언트처럼 nsenter 를 바로 불러야 $! 로 멈출 수 있다.
 nsenter -t "$NS2_PID" -n --preserve-credentials "$CLIENT" -k "$WORK/connector" -i ztgate1 connector 192.0.3.1 "$PORT" v-lan \
