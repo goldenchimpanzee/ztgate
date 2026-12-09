@@ -164,6 +164,7 @@ printf '%s %s %s %d  # e2e\n' "$EID" "$EKEY" "$CLI_TUN" $(( $(date +%s) + 600 ))
 cat > "$ACL" <<EOF
 10.0.0.0/24  $SRV_TUN       icmp  any  allow
 10.0.0.0/24  $ROUTED_NET    icmp  any  allow
+10.0.0.0/24  $ROUTED_NET    tcp   8080 allow
 10.0.0.0/24  $SRV_TUN       udp   5353 allow  group=ops
 any          any            any   any  deny
 # 위의 deny 뒤라 어떤 패킷도 이 줄까지 오지 않는다. 경로는 판정 순서와 상관없이 allow 줄에서 나오므로
@@ -183,7 +184,7 @@ python3 "$ROOT_DIR/tools/idp/mint.py" keys "$IDP" > /dev/null || { echo "mint.py
 "$SERVER" genkey "$WORK/server.key" > /dev/null || { echo "genkey failed"; exit 1; }
 # -L 15: 세션 키를 15초마다 바꾼다. 아래의 시험이 모두 키 교체(v10, 세션을 끊지 않는다)를 몇 번씩
 # 지나며 돈다. 마지막에 클라이언트가 끊기지 않고 키를 바꿨는지 본다 ("rekey").
-stdbuf -oL "$SERVER" -v -L 15 ${ZTGATE_WORKERS:+-w "$ZTGATE_WORKERS"} -e "$ENROLL" -k "$WORK/server.key" -t "$TCP_PORT" -u "$IDP/idp.conf" -d "$WORK/dns.conf" "$PORT" "$DEVICES" "$ACL" > "$SLOG" 2>&1 &
+stdbuf -oL "$SERVER" -v -F -L 15 ${ZTGATE_WORKERS:+-w "$ZTGATE_WORKERS"} -e "$ENROLL" -k "$WORK/server.key" -t "$TCP_PORT" -u "$IDP/idp.conf" -d "$WORK/dns.conf" "$PORT" "$DEVICES" "$ACL" > "$SLOG" 2>&1 &
 SRV_PID=$!
 wait_for 5 sh -c "ip -o link show type tun | grep -q ." || { echo "server did not start"; cat "$SLOG"; exit 1; }
 SRV_IF=$(ip -o link show type tun | awk -F': ' '{print $2}' | grep -vxF "$before" | head -n 1)
@@ -377,6 +378,20 @@ check "connector: no route to its own network is pushed into the tunnel" \
 	sh -c "! nsenter -t $NS2_PID -n --preserve-credentials ip route show 198.51.100.0/24 | grep -q ztgate1"
 check "connector: the client reaches $RESOURCE through the connector" ping_ok "$RESOURCE"
 check "connector: the server relayed it instead of using its own tun" log_has "$SLOG" "[udp->connector]"
+
+# 실제 TCP 연결 (서버는 -F 로 흐름 표를 켰다): SYN 이 흐름을 열고 자원의 SYN-ACK 이 그것을 성립시켜야
+# 데이터가 오간다. 자원 쪽은 한 줄을 받아 그대로 돌려주는 리스너다.
+in_res python3 -c '
+import socket
+s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("0.0.0.0", 8080)); s.listen(1); s.settimeout(10)
+c, _ = s.accept(); c.settimeout(5); c.sendall(c.recv(100)); c.close()
+' &
+RES_TCP_PID=$!
+sleep 0.3
+check "connector: a tcp connection to $RESOURCE:8080 opens and carries data (flow table on)" \
+	in_cli timeout 5 bash -c "exec 3<>/dev/tcp/$RESOURCE/8080; echo hello >&3; read -r line <&3; [ \"\$line\" = hello ]"
+wait "$RES_TCP_PID" 2>/dev/null
 
 # 내부망 쪽에서 터널로 연결을 시작하는 것은 막힌다. 자원이 커넥터를 거쳐 클라이언트에
 # 닿을 길을 일부러 만들어 주고 시도한다.
