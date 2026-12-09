@@ -933,6 +933,19 @@ def udp_packet(src, dst, dport, ident):
     return ip[:10] + struct.pack("!H", checksum(ip)) + ip[12:] + udp
 
 
+def tcp_segment(src, dst, sport, dport, flags, seq=1000, ack=0):
+    """TCP 머리 하나 (데이터 없음). 받는 쪽 커널이 들이도록 체크섬을 채운다."""
+    tcp = struct.pack("!HHIIBBHHH", sport, dport, seq, ack, 5 << 4, flags, 65535, 0, 0)
+    pseudo = src + dst + struct.pack("!BBH", 0, 6, len(tcp))
+    return tcp[:16] + struct.pack("!H", checksum(pseudo + tcp)) + tcp[18:]
+
+
+def tcp_packet(src, dst, sport, dport, flags, seq=1000, ack=0):
+    tcp = tcp_segment(src, dst, sport, dport, flags, seq, ack)
+    ip = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(tcp), 7, 0, 64, 6, 0, src, dst)
+    return ip[:10] + struct.pack("!H", checksum(ip)) + ip[12:] + tcp
+
+
 def ip_fragment(src, dst, proto, ident, offset, more, payload):
     """IPv4 조각 하나. offset 은 8바이트 단위, more 는 MF. 뒷조각(offset > 0)의 앞 4바이트는 포트가 아니다."""
     frag = (0x2000 if more else 0) | offset
@@ -1331,7 +1344,8 @@ def flow_tests(path):
     outside_ip = "10.77.0.1"
     fd, acl_path = tempfile.mkstemp(prefix="acl.", suffix=".conf")
     with os.fdopen(fd, "w") as f:
-        f.write("10.0.0.0/24 10.77.0.0/16 udp any allow\n10.0.0.0/24 10.0.0.1 icmp any allow\n")
+        f.write("10.0.0.0/24 10.77.0.0/16 udp any allow\n10.0.0.0/24 10.77.0.0/16 tcp any allow\n"
+                "10.0.0.0/24 10.0.0.1 icmp any allow\n")
     subprocess.run(["ip", "addr", "add", outside_ip + "/32", "dev", "lo"], check=True)
     srv = Server(path, acl_path, opts=["-F"])
     outside = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -1392,6 +1406,74 @@ def flow_tests(path):
         expect("stateful: the same icmp error addressed to another client is not",
                (describe(c2.recv()), dropped() - before), ("no response", 1))
         raw.close()
+
+        # TCP 는 상태를 따라간다 (flow.h). 바깥 장비의 커널이 리스너로 답하고, raw 소켓으로 아무 플래그나 보낸다.
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind((outside_ip, 7100))
+        listener.listen(4)
+        rawtcp = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_TCP)
+        rawtcp.bind((outside_ip, 0))
+        me, there = TUN_IP, socket.inet_aton(outside_ip)
+
+        def from_outside(sport, dport, flags):
+            rawtcp.sendto(tcp_segment(there, me, sport, dport, flags, seq=5000, ack=1001), ("10.0.0.3", 0))
+
+        def tcp_flags():
+            """클라이언트가 받은 TCP 의 플래그, 받은 것이 없으면 None."""
+            r = c.recv()
+            inner = r[2] if r and r[0] == DATA else b""
+            return (inner[33], inner) if len(inner) >= 40 and inner[9] == 6 else (None, inner)
+
+        c.drain()
+        before = dropped()
+        from_outside(7100, 41000, 0x10)
+        expect("tcp: an ACK on a connection the client never opened is dropped", (tcp_flags()[0], dropped() - before), (None, 1))
+
+        c.send(data(idx, None, tcp_packet(me, there, 41000, 7100, 0x02, seq=1000)))
+        flags, inner = tcp_flags()
+        expect("tcp: the client's SYN gets the SYN-ACK", flags, 0x12)
+        server_seq = struct.unpack("!I", inner[24:28])[0] if inner else 0
+        c.send(data(idx, None, tcp_packet(me, there, 41000, 7100, 0x10, seq=1001, ack=server_seq + 1)))
+
+        before = dropped()
+        from_outside(7100, 41000, 0x02)
+        expect("tcp: a SYN from the outside on the open pair is dropped", (tcp_flags()[0], dropped() - before), (None, 1))
+        from_outside(7100, 41000, 0x10)
+        expect("tcp: an ACK on the established connection is delivered", tcp_flags()[0], 0x10)
+        from_outside(7100, 41000, 0x11)
+        expect("tcp: a FIN is delivered", tcp_flags()[0], 0x11)
+
+        c.send(data(idx, None, tcp_packet(me, there, 41000, 7100, 0x04, seq=1001)))
+        before = dropped()
+        from_outside(7100, 41000, 0x10)
+        expect("tcp: after the client's RST the connection is closed", (tcp_flags()[0], dropped() - before), (None, 1))
+
+        # 리스너가 없는 포트: 바깥 커널의 RST 는 들이고, 그 뒤로는 닫힌다.
+        c.send(data(idx, None, tcp_packet(me, there, 41001, 7101, 0x02, seq=1000)))
+        expect("tcp: the outside's RST to a SYN is delivered", (tcp_flags()[0] or 0) & 0x04, 0x04)
+        before = dropped()
+        from_outside(7101, 41001, 0x12)
+        expect("tcp: ...and then the pair is closed, even to a SYN-ACK", (tcp_flags()[0], dropped() - before), (None, 1))
+
+        # SYN 을 보낸 뒤 상대의 SYN-ACK 말고 다른 것은 들이지 않는다. 답하지 않는 상대(10.77.0.9 는 커널이
+        # 버린다)를 두고 그 주소인 척 IP 머리째 보낸다.
+        subprocess.run(["ip", "route", "add", "blackhole", "10.77.0.9/32"], check=True)
+        spoof = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_RAW)
+        silent = socket.inet_aton("10.77.0.9")
+        try:
+            c.send(data(idx, None, tcp_packet(me, silent, 41002, 7102, 0x02, seq=1000)))
+            c.drain()
+            before = dropped()
+            spoof.sendto(tcp_packet(silent, me, 7102, 41002, 0x10, seq=5000, ack=1001), ("10.0.0.3", 0))
+            expect("tcp: a bare ACK to a SYN not yet answered is dropped", (tcp_flags()[0], dropped() - before), (None, 1))
+            spoof.sendto(tcp_packet(silent, me, 7102, 41002, 0x12, seq=5000, ack=1001), ("10.0.0.3", 0))
+            expect("tcp: ...the SYN-ACK is delivered", tcp_flags()[0], 0x12)
+        finally:
+            spoof.close()
+            subprocess.run(["ip", "route", "del", "blackhole", "10.77.0.9/32"])
+        rawtcp.close()
+        listener.close()
     finally:
         outside.close()
         srv.stop()

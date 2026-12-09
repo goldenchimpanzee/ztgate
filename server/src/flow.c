@@ -15,8 +15,20 @@ typedef struct flow {
 	uint8_t proto;
 	uint8_t family;		/* 4 / 6 */
 	uint8_t used;
+	uint8_t state;		/* TCP 의 상태 (TS_*). 다른 프로토콜은 0 */
 	time_t seen;		/* CLOCK_MONOTONIC 초 */
 } flow_t;
+
+/* TCP 의 상태 (flow.h). */
+#define TS_SYN_SENT	1
+#define TS_ESTABLISHED	2
+#define TS_CLOSING	3
+
+#define TCP_FIN		0x01
+#define TCP_SYN		0x02
+#define TCP_RST		0x04
+#define TCP_ACK		0x10
+#define TCP_NOFLAGS	(-1)	/* 플래그를 읽을 수 없다 (ICMP 오류에 담긴 앞부분) */
 
 /* 버킷 하나에 자리 넷. 해시가 같은 흐름이 다섯째로 오면 넷 중 가장 오래된 것을 지운다. */
 #define WAYS		4
@@ -30,13 +42,18 @@ static pthread_mutex_t stripe[STRIPES];
 static int enabled;
 static int count;
 
-#define TCP_TTL		300
+#define SYN_SENT_TTL	60
+#define ESTABLISHED_TTL	7800
+#define CLOSING_TTL	120
 #define UDP_TTL		60
 #define ICMP_TTL	30
 
-static time_t ttl(uint8_t proto)
+static time_t ttl(const flow_t *f)
 {
-	return proto == IPPROTO_NUM_TCP ? TCP_TTL : proto == IPPROTO_NUM_UDP ? UDP_TTL : ICMP_TTL;
+	if (f->proto == IPPROTO_NUM_TCP) {
+		return f->state == TS_ESTABLISHED ? ESTABLISHED_TTL : f->state == TS_CLOSING ? CLOSING_TTL : SYN_SENT_TTL;
+	}
+	return f->proto == IPPROTO_NUM_UDP ? UDP_TTL : ICMP_TTL;
 }
 
 void flow_enable(void)
@@ -61,12 +78,13 @@ int flow_count(void)
 
 /* 패킷의 흐름 열쇠. src_is_client 면 출발지가 클라이언트 쪽이다. 열쇠를 뽑을 수 없으면 0: 읽을 수
  * 없다, IPv6 확장 헤더를 끝까지 따라가지 못했다, 조각이다(첫 조각도 — 뒷조각과 짝을 지을 수 없다),
- * 포트가 패킷 안에 없다, echo 가 아닌 ICMP 다. */
-static int key(const uint8_t *ip, int len, int src_is_client, flow_t *k)
+ * 포트가 패킷 안에 없다, echo 가 아닌 ICMP 다. TCP 면 flags 에 플래그를, 읽을 수 없으면 TCP_NOFLAGS 를. */
+static int key(const uint8_t *ip, int len, int src_is_client, flow_t *k, int *flags)
 {
 	uint16_t sp = 0, dp = 0;
 	ip_pkt_t p;
 
+	*flags = TCP_NOFLAGS;
 	if (len <= 0 || ip_parse(ip, (size_t)len, &p) < 0 || !p.complete || p.frag) {
 		return 0;
 	}
@@ -77,6 +95,9 @@ static int key(const uint8_t *ip, int len, int src_is_client, flow_t *k)
 		}
 		sp = p.sport;
 		dp = p.dport;
+		if (p.proto == IPPROTO_NUM_TCP && p.l4_off + 14 <= len) {
+			*flags = ip[p.l4_off + 13];
+		}
 	}
 	else if (p.proto == IPPROTO_NUM_ICMP || p.proto == IPPROTO_NUM_ICMPV6) {
 		/* echo 와 그 답만 흐름으로 친다. 둘은 id(4..5 바이트)가 같다. */
@@ -124,16 +145,43 @@ static int same(const flow_t *a, const flow_t *b)
 		a->c_port == b->c_port && a->r_port == b->r_port && a->proto == b->proto;
 }
 
+static void forget(flow_t *slot)
+{
+	slot->used = 0;
+	__atomic_fetch_sub(&count, 1, __ATOMIC_RELAXED);
+}
+
+/* 클라이언트가 보낸 TCP 가 흐름의 상태를 어떻게 바꾸는가 (flow.h). */
+static void tcp_outbound(flow_t *slot, int flags)
+{
+	if (flags & TCP_FIN) {
+		slot->state = TS_CLOSING;
+	}
+	else if ((flags & (TCP_SYN | TCP_ACK)) == TCP_SYN) {
+		/* 닫힌 연결의 포트 쌍을 다시 쓴다 */
+		if (slot->state == TS_CLOSING) {
+			slot->state = TS_SYN_SENT;
+		}
+	}
+	else if ((flags & TCP_ACK) && slot->state == TS_SYN_SENT) {
+		slot->state = TS_ESTABLISHED;
+	}
+}
+
 void flow_outbound(const uint8_t *ip, int len)
 {
 	flow_t k;
 	flow_t *slot, *oldest;
 	uint32_t b;
 	time_t now;
+	int flags;
 	int i;
 
-	if (!enabled || !key(ip, len, 1, &k)) {
+	if (!enabled || !key(ip, len, 1, &k, &flags)) {
 		return;
+	}
+	if (k.proto == IPPROTO_NUM_TCP) {
+		k.state = (flags & TCP_FIN) ? TS_CLOSING : (flags & (TCP_SYN | TCP_ACK)) == TCP_SYN ? TS_SYN_SENT : TS_ESTABLISHED;
 	}
 	b = bucket_of(&k);
 	now = mono_now();
@@ -143,7 +191,15 @@ void flow_outbound(const uint8_t *ip, int len)
 	for (i = 0; i < WAYS; i++) {
 		slot = &table[b][i];
 		if (slot->used && same(slot, &k)) {
-			slot->seen = now;
+			if (k.proto == IPPROTO_NUM_TCP && (flags & TCP_RST)) {
+				forget(slot);
+			}
+			else {
+				if (k.proto == IPPROTO_NUM_TCP) {
+					tcp_outbound(slot, flags);
+				}
+				slot->seen = now;
+			}
 			pthread_mutex_unlock(&stripe[b % STRIPES]);
 			return;
 		}
@@ -151,6 +207,11 @@ void flow_outbound(const uint8_t *ip, int len)
 		if (!slot->used || (oldest->used && slot->seen < oldest->seen)) {
 			oldest = slot;
 		}
+	}
+	/* 모르는 연결을 끊는 RST 는 적을 것이 없다. */
+	if (k.proto == IPPROTO_NUM_TCP && (flags & TCP_RST)) {
+		pthread_mutex_unlock(&stripe[b % STRIPES]);
+		return;
 	}
 	if (!oldest->used) {
 		__atomic_fetch_add(&count, 1, __ATOMIC_RELAXED);
@@ -161,7 +222,32 @@ void flow_outbound(const uint8_t *ip, int len)
 	pthread_mutex_unlock(&stripe[b % STRIPES]);
 }
 
-static int lookup(const flow_t *k)
+/* 상대가 보낸 TCP 를 이 상태의 흐름에 들이는가. 들이면 상태를 바꾼다. 0 이면 버리고, -1 이면 들이고
+ * 흐름을 지운다 (RST). */
+static int tcp_inbound(flow_t *slot, int flags)
+{
+	if (flags == TCP_NOFLAGS) {
+		return 1;		/* ICMP 오류에 담긴 앞부분: 흐름이 있는지만 본다 */
+	}
+	if (flags & TCP_RST) {
+		return -1;
+	}
+	if ((flags & (TCP_SYN | TCP_ACK)) == TCP_SYN) {
+		return 0;		/* 상대가 이 포트 쌍으로 새 연결을 건다 */
+	}
+	if (slot->state == TS_SYN_SENT) {
+		if ((flags & (TCP_SYN | TCP_ACK)) != (TCP_SYN | TCP_ACK)) {
+			return 0;
+		}
+		slot->state = TS_ESTABLISHED;
+	}
+	if (flags & TCP_FIN) {
+		slot->state = TS_CLOSING;
+	}
+	return 1;
+}
+
+static int lookup(const flow_t *k, int flags)
 {
 	uint32_t b = bucket_of(k);
 	time_t now = mono_now();
@@ -172,13 +258,17 @@ static int lookup(const flow_t *k)
 		flow_t *slot = &table[b][i];
 
 		if (slot->used && same(slot, k)) {
-			if (now - slot->seen <= ttl(k->proto)) {
-				slot->seen = now;
+			if (now - slot->seen > ttl(slot)) {
+				forget(slot);
+				break;
+			}
+			ok = k->proto == IPPROTO_NUM_TCP ? tcp_inbound(slot, flags) : 1;
+			if (ok < 0) {
+				forget(slot);
 				ok = 1;
 			}
-			else {
-				slot->used = 0;
-				__atomic_fetch_sub(&count, 1, __ATOMIC_RELAXED);
+			else if (ok) {
+				slot->seen = now;
 			}
 			break;
 		}
@@ -205,6 +295,7 @@ int flow_inbound_ok(const uint8_t *ip, int len)
 	const uint8_t *inner;
 	ip_pkt_t p;
 	flow_t k;
+	int flags;
 	int n;
 
 	if (!enabled) {
@@ -215,7 +306,7 @@ int flow_inbound_ok(const uint8_t *ip, int len)
 	}
 
 	if (!icmp_error(&p)) {
-		return key(ip, len, 0, &k) && lookup(&k);
+		return key(ip, len, 0, &k, &flags) && lookup(&k, flags);
 	}
 
 	/* ICMP 오류: 안에 담긴 원래 패킷은 클라이언트가 보낸 것이다 (출발지가 클라이언트). 담긴 패킷을
@@ -251,5 +342,6 @@ int flow_inbound_ok(const uint8_t *ip, int len)
 		return 0;
 	}
 
-	return key(copy, n, 1, &k) && lookup(&k);
+	/* 담긴 것은 앞 8바이트뿐이라 TCP 플래그가 없다. 있더라도 이 오류는 상태를 바꾸지 않는다. */
+	return key(copy, n, 1, &k, &flags) && lookup(&k, TCP_NOFLAGS);
 }
