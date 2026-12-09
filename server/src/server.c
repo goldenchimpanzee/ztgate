@@ -219,7 +219,29 @@ static int net_config_for(const device_t *dev, net_config_t *cfg)
  * 커넥터 장비의 nftables 가 한다 — 서버는 연결 상태를 추적하지 않는다.
  *
  * 커넥터가 맡은 대역인데 커넥터가 붙어 있지 않으면 버린다. 서버의 tun 으로 대신 보내지
- * 않는다 — 같은 목적지가 커넥터의 상태에 따라 다른 길로 가면 정책을 읽을 수 없다. */
+ * 않는다 — 같은 목적지가 커넥터의 상태에 따라 다른 길로 가면 정책을 읽을 수 없다.
+ *
+ * 한 대역을 커넥터 여럿이 맡을 수 있다 (ADR 0017). 그중 살아 있는 것에서 (출발지, 목적지) 쌍마다
+ * 하나를 고른다 (device_connector_for). 커넥터는 masquerade 하므로 한 연결은 늘 같은 커넥터로
+ * 가야 하고, 쌍으로 고르면 뒷조각과 ICMP 도 같은 커넥터로 간다. */
+
+/* 커넥터는 10초마다 keepalive 를 보낸다. 둘을 잃어도 살아 있다고 보고, 그보다 조용하면 그 커넥터의
+ * 몫을 다른 커넥터로 넘긴다. 세션이 만료(PEER_TIMEOUT)되기까지 기다리지 않는다. */
+#define CONNECTOR_STALE_SEC 25
+
+static int connector_alive(const device_t *dev)
+{
+	peer_t *p = peer_find_device(dev->id);
+	time_t seen;
+
+	if (p == NULL || p->enroll) {
+		return 0;
+	}
+	PEER_LOCK(p);
+	seen = p->last_seen;
+	PEER_UNLOCK(p);
+	return mono_now() - seen <= CONNECTOR_STALE_SEC;
+}
 
 /* 클라이언트가 보낸 패킷(ACL 을 지났다)을 그 대역을 맡은 커넥터의 세션으로. 평문은
  * packet + PKT_HDR_LEN 에 n 바이트 있다. */
@@ -1444,6 +1466,7 @@ static void udp_data(int32_t sock, int tun_fd, uint8_t *packet, size_t cap, int 
 	uint8_t *ip;
 	int verdict;
 	int prev;
+	int matched;
 
 	peer = peer_find_idx(h->session_idx);
 	if (peer == NULL) {
@@ -1564,7 +1587,13 @@ static void udp_data(int32_t sock, int tun_fd, uint8_t *packet, size_t cap, int 
 	/* 이 흐름의 답은 돌아올 때 들인다 (flow.h, -F). */
 	flow_outbound(ip, n);
 
-	conn_dev = device_connector_for(inner_dst);
+	conn_dev = device_connector_for(inner, inner_dst, connector_alive, &matched);
+	if (matched && conn_dev == NULL) {
+		LOG_LIMITED(LOG_DROP, "[drop] %s -> %s: no connector for that network is connected\n",
+				ip_str(inner, ib), ip_str(inner_dst, ob));
+		STAT_INC(connector_offline);
+		return;
+	}
 	if (conn_dev != NULL) {
 		LOG_VERBOSE("[udp->connector] %d bytes %s -> %s\n", n, ip_str(inner, ib),
 				ip_str(inner_dst, ob));

@@ -273,22 +273,72 @@ int device_connector_has(const device_t *dev, struct in_addr dst)
 	return 0;
 }
 
-const device_t *device_connector_for(struct in_addr dst)
+/* d 가 dst 를 맡은 가장 긴 접두어. 맡지 않으면 -1. */
+static int connector_len(const device_t *d, struct in_addr dst)
+{
+	int len = -1;
+	int k;
+
+	for (k = 0; k < d->n_connector; k++) {
+		const net_route_t *r = &d->connector[k];
+
+		if ((dst.s_addr & prefix_mask(r->prefix_len)) == r->addr && r->prefix_len > len) {
+			len = r->prefix_len;
+		}
+	}
+	return len;
+}
+
+/* rendezvous hash 의 점수. 섞기만 하면 되고 비밀은 아니다 — 클라이언트가 목적지를 골라 어느 커넥터로
+ * 갈지 정해도 그 커넥터가 맡은 대역 안이다. FNV-1a 로 모으고 splitmix64 의 끝 단계로 섞는다. */
+static uint64_t connector_score(struct in_addr src, struct in_addr dst, const uint8_t id[DEVICE_ID_LEN])
+{
+	uint8_t buf[8 + DEVICE_ID_LEN];
+	uint64_t h = 1469598103934665603ull;
+	size_t i;
+
+	memcpy(buf, &src.s_addr, 4);
+	memcpy(buf + 4, &dst.s_addr, 4);
+	memcpy(buf + 8, id, DEVICE_ID_LEN);
+	for (i = 0; i < sizeof(buf); i++) {
+		h = (h ^ buf[i]) * 1099511628211ull;
+	}
+	h ^= h >> 30;
+	h *= 0xbf58476d1ce4e5b9ull;
+	h ^= h >> 27;
+	h *= 0x94d049bb133111ebull;
+	h ^= h >> 31;
+	return h;
+}
+
+const device_t *device_connector_for(struct in_addr src, struct in_addr dst,
+		int (*alive)(const device_t *dev), int *matched)
 {
 	const device_t *best = NULL;
+	uint64_t best_score = 0, score;
 	int best_len = -1;
-	int i, k;
+	int i, len;
 
+	/* 접두어가 먼저다. 더 좁은 대역을 맡은 커넥터가 죽었다고 넓은 대역의 커넥터로 돌리지 않는다 —
+	 * 지금처럼 같은 목적지는 늘 같은 대역의 커넥터들로만 간다. */
 	for (i = 0; i < nconnectors; i++) {
+		len = connector_len(&devices[connectors[i]], dst);
+		if (len > best_len) {
+			best_len = len;
+		}
+	}
+	*matched = best_len >= 0;
+
+	for (i = 0; i < nconnectors && best_len >= 0; i++) {
 		const device_t *d = &devices[connectors[i]];
 
-		for (k = 0; k < d->n_connector; k++) {
-			const net_route_t *r = &d->connector[k];
-
-			if ((dst.s_addr & prefix_mask(r->prefix_len)) == r->addr && r->prefix_len > best_len) {
-				best = d;
-				best_len = r->prefix_len;
-			}
+		if (connector_len(d, dst) != best_len || !alive(d)) {
+			continue;
+		}
+		score = connector_score(src, dst, d->id);
+		if (best == NULL || score > best_score) {
+			best = d;
+			best_score = score;
 		}
 	}
 

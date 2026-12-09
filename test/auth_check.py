@@ -1829,6 +1829,9 @@ CON_ID = bytes(range(0x90, 0xa0))
 CON_KEY = bytes(range(0xa0, 0xc0))
 CON_LINE = "%s %s 10.0.0.9 connector=198.51.100.0/24  # connector" % (CON_ID.hex(), CON_KEY.hex())
 RESOURCE = socket.inet_aton("198.51.100.10")
+CON2_ID = bytes(range(0xc0, 0xd0))
+CON2_KEY = bytes(range(0xd0, 0xf0))
+CON2_LINE = "%s %s 10.0.0.10 connector=198.51.100.0/24  # second connector" % (CON2_ID.hex(), CON2_KEY.hex())
 
 
 def jwks_refresh_tests(idp_dir):
@@ -2359,6 +2362,65 @@ def connector_tests(srv, acl_path, dev_path):
     time.sleep(0.3)
     expect("connector: it cannot send to the server's own address",
            "no client session there" in srv.text()[before:], True)
+
+    # 같은 대역을 맡은 커넥터 둘 (ADR 0017). (출발지, 목적지) 쌍마다 살아 있는 하나로 간다.
+    write_devices(dev_path, LINE1, LINE2, CON_LINE, CON2_LINE)
+    srv.reload()
+    con2 = Client()
+    r = con2.request(dev_id=CON2_ID)
+    r = con2.auth(r[2], key=CON2_KEY, dev_id=CON2_ID)
+    expect("connectors: the second one's handshake", describe(r), "RES_HANDSHAKE")
+    c2idx = r[1]
+    con.send(keepalive(cidx))
+    con.recv()
+
+    def owner(last):
+        """198.51.100.<last> 로 보낸 ping 을 받은 커넥터 (1, 2), 아무도 받지 않으면 0."""
+        con.drain()
+        con2.drain()
+        ping = echo_request(TUN_IP, socket.inet_aton("198.51.100.%d" % last), 1000 + last)
+        cl.send(data(idx, None, ping))
+        got = 0
+        for n, c in ((1, con), (2, con2)):
+            c.sock.settimeout(0.2)
+            r = c.recv()
+            c.sock.settimeout(1.0)
+            if r and r[0] == DATA and r[2] == ping:
+                got = got * 10 + n
+        return got
+
+    dsts = range(1, 25)
+    first = {d: owner(d) for d in dsts}
+    expect("connectors: every packet reaches exactly one", sorted(set(first.values())), [1, 2])
+    expect("connectors: the same pair keeps its connector", [owner(d) for d in dsts], [first[d] for d in dsts])
+
+    con2.send(seal(DISCONNECT, c2idx, bytes([DISCONNECT_CLIENT_EXIT])))
+    time.sleep(0.3)
+    expect("connectors: the second leaves, all pairs go to the first", {owner(d) for d in dsts}, {1})
+
+    r = con2.request(dev_id=CON2_ID)
+    r = con2.auth(r[2], key=CON2_KEY, dev_id=CON2_ID)
+    c2idx = r[1]
+    expect("connectors: it comes back and takes its own pairs again", [owner(d) for d in dsts], [first[d] for d in dsts])
+
+    # 말없이 죽은 커넥터: 세션은 남아 있지만 25초(CONNECTOR_STALE_SEC) 넘게 아무것도 보내지 않는다.
+    # 첫 번째는 그동안 keepalive 를 보낸다.
+    for _ in range(6):
+        time.sleep(4.5)
+        con.send(keepalive(cidx))
+        con.recv()
+    expect("connectors: a silent one loses its pairs after 25 s", {owner(d) for d in dsts}, {1})
+    con2.send(keepalive(c2idx))
+    con2.recv()
+    expect("connectors: it speaks again and gets them back", [owner(d) for d in dsts], [first[d] for d in dsts])
+
+    con.send(seal(DISCONNECT, cidx, bytes([DISCONNECT_CLIENT_EXIT])))
+    con2.send(seal(DISCONNECT, c2idx, bytes([DISCONNECT_CLIENT_EXIT])))
+    time.sleep(0.3)
+    before = len(srv.text())
+    expect("connectors: none connected, the packet is dropped", owner(10), 0)
+    expect("connectors: ...and the server says why",
+           "no connector for that network is connected" in srv.text()[before:], True)
 
     write_devices(dev_path, LINE1, LINE2)
     srv.reload()

@@ -79,7 +79,12 @@ int device_posture_ok(const device_t *dev, const posture_report_t *posture);
 int device_token_parse(const char *tok, device_t *d);
 
 /* dst 를 맡은 커넥터 기기. 없으면 NULL. 대역이 겹치면 더 좁은 쪽이 맡는다. */
-const device_t *device_connector_for(struct in_addr dst);
+/* dst 를 맡은 커넥터 (ADR 0017). 가장 긴 접두어로 맡은 커넥터들이 후보이고, 그중 alive 가 1 인 것에서
+ * (src, dst, 기기 ID) 의 hash 가 가장 큰 것을 고른다. 같은 쌍은 늘 같은 커넥터로 가고, 하나가 빠지면
+ * 그 커넥터의 쌍만 옮긴다. 맡은 커넥터가 없으면 *matched 가 0, 있지만 살아 있는 것이 없으면 *matched 가
+ * 1 이고 NULL 이다. */
+const device_t *device_connector_for(struct in_addr src, struct in_addr dst,
+		int (*alive)(const device_t *dev), int *matched);
 
 /* dst 가 이 커넥터가 맡은 대역 안이면 1. */
 int device_connector_has(const device_t *dev, struct in_addr dst);
