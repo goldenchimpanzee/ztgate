@@ -224,7 +224,7 @@ server.registerTool('acl_set', {
 	inputSchema: {
 		rules: z.array(z.object({
 			src: z.string().describe('a.b.c.d, a.b.c.d/n or "any"'),
-			dst: z.string().describe('a.b.c.d, a.b.c.d/n or "any"'),
+			dst: z.string().describe('a.b.c.d, a.b.c.d/n, "any" or host=<DNS name> (resolved every minute by ztgate-hosts.timer)'),
 			proto: z.string().describe('"icmp", "tcp", "udp", "any" or a protocol number'),
 			dport: z.string().optional().describe('"n", "lo-hi" or "any" (tcp/udp only; default "any")'),
 			action: z.enum(['allow', 'deny']),

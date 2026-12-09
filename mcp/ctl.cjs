@@ -29,6 +29,7 @@ const UNIT = 'ztgate.service';
 const ETC = '/etc/ztgate';
 const DEVICE_FILE = `${ETC}/devices.conf`;
 const ACL_FILE = `${ETC}/acl.conf`;
+const ACL_HOSTS_FILE = `${ETC}/acl-hosts`;	/* host= 이름의 주소. ztgate_hosts.py 가 쓴다 (ADR 0016) */
 const ENROLL_FILE = `${ETC}/enroll.conf`;
 const ENV_FILE = `${ETC}/server.env`;
 const LOCK_FILE = `${ETC}/.ztgate.lock`;	/* server/src/enroll.c 의 config_lock 과 같은 파일 */
@@ -126,6 +127,38 @@ function isIPv4(s) {
 	return typeof s === 'string' &&
 		/^(0|[1-9]\d{0,2})(\.(0|[1-9]\d{0,2})){3}$/.test(s) &&
 		s.split('.').every((o) => Number(o) <= 255);
+}
+
+/* ACL 목적지의 host=<이름>. server/src/acl.c 의 host_name_ok 와 같은 규칙이다 (대문자는 받아 소문자로 쓴다). */
+const HOST_NAME = /^(?=.{1,253}$)[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$/;
+
+function hostDst(s) {
+	if (typeof s !== 'string' || !s.startsWith('host=')) {
+		return null;
+	}
+	const name = s.slice(5).toLowerCase();
+
+	return HOST_NAME.test(name) ? `host=${name}` : null;
+}
+
+/* acl-hosts 의 "이름 주소 주소 ..." 줄. 없거나 읽을 수 없으면 빈 것이다. */
+function readAclHosts() {
+	const out = {};
+	let text;
+
+	try {
+		text = readOwned(ACL_HOSTS_FILE, 'utf8');
+	} catch (e) {
+		return out;
+	}
+	for (const raw of text.split('\n')) {
+		const tok = raw.replace(/#.*/, '').trim().split(/\s+/).filter(Boolean);
+
+		if (tok.length >= 1) {
+			out[tok[0]] = tok.slice(1);
+		}
+	}
+	return out;
 }
 
 function isCidr(s) {
@@ -1370,12 +1403,21 @@ const COMMANDS = {
 	acl_get() {
 		const rules = readAcl();
 		const running = unit().running;
+		const names = (rules || []).filter((r) => r.dst.startsWith('host=')).map((r) => r.dst.slice(5));
+		const known = readAclHosts();
+		const resolved = {};
+
+		/* 이름 규칙이 지금 어느 주소에 맞는지. 비어 있으면 아직 풀리지 않아 아무것에도 맞지 않는다. */
+		for (const name of names) {
+			resolved[name] = known[name.toLowerCase()] || [];
+		}
 
 		return {
 			enabled: rules !== null,
 			rules: rules || [],
+			...(names.length > 0 ? { resolved } : {}),
 			restart_required: aclPending(running),
-			note: 'first matching rule wins; no match means deny. An allow rule with a require denies the packet when the last reported posture of the session falls short (later rules are not tried); likewise an allow rule with users only admits sessions where one of those users (or a member of one of those groups) is logged in with an unexpired token. Applies to client -> server packets only. Rule changes apply without a restart; turning the ACL on or off needs server_restart.',
+			note: 'first matching rule wins; no match means deny. An allow rule with a require denies the packet when the last reported posture of the session falls short (later rules are not tried); likewise an allow rule with users only admits sessions where one of those users (or a member of one of those groups) is logged in with an unexpired token. Applies to client -> server packets only. A dst of host=<name> matches the addresses ztgate-hosts.timer last resolved for that name (resolved; empty means it matches nothing yet). Rule changes apply without a restart; turning the ACL on or off needs server_restart.',
 		};
 	},
 
@@ -1397,7 +1439,9 @@ const COMMANDS = {
 
 			if (!r || typeof r !== 'object') fail(`rule ${i}: must be an object`);
 			if (!isCidr(r.src)) fail(`rule ${i}: bad src '${r.src}' (a.b.c.d, a.b.c.d/n, any)`);
-			if (!isCidr(r.dst)) fail(`rule ${i}: bad dst '${r.dst}' (a.b.c.d, a.b.c.d/n, any)`);
+			const host = hostDst(r.dst);
+
+			if (!isCidr(r.dst) && host === null) fail(`rule ${i}: bad dst '${r.dst}' (a.b.c.d, a.b.c.d/n, any, host=<name>)`);
 			if (!isProto(r.proto)) fail(`rule ${i}: bad proto '${r.proto}' (icmp, tcp, udp, any, 0-255)`);
 			if (!isPort(dport)) fail(`rule ${i}: bad dport '${dport}' (n, lo-hi, any)`);
 			if (r.action !== 'allow' && r.action !== 'deny') fail(`rule ${i}: action must be allow or deny`);
@@ -1420,7 +1464,7 @@ const COMMANDS = {
 				fail(`rule ${i}: full_tunnel is only for allow rules with dst any`);
 			}
 
-			const line = [r.src, r.dst, r.proto, dport, r.action, ...reqTokens(require),
+			const line = [r.src, host || r.dst, r.proto, dport, r.action, ...reqTokens(require),
 				...users.users.map((n) => `user=${n}`), ...users.groups.map((n) => `group=${n}`),
 				...tags.map((t) => `tag=${t}`), ...(r.full_tunnel ? ['fulltunnel'] : [])].join(' ');
 

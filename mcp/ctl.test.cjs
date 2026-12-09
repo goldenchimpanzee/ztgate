@@ -32,6 +32,14 @@ test('enroll_create: conditions, tags and connector ranges longer than the serve
 	assert.throws(() => COMMANDS.enroll_create(req), /too long/);
 });
 
+test('acl_set: a host= name the server would refuse is refused', () => {
+	for (const dst of ['host=git_corp', 'host=-git.corp', 'host=', `host=${'a'.repeat(64)}.corp`]) {
+		const rule = { src: 'any', dst, proto: 'tcp', dport: '443', action: 'allow' };
+
+		assert.throws(() => COMMANDS.acl_set({ rules: [rule] }), /bad dst/, dst);
+	}
+});
+
 test('acl_set: a rule longer than an ACL line the server reads is refused', () => {
 	const rule = {
 		src: '255.255.255.255/32', dst: '255.255.255.255/32', proto: 'tcp', dport: '65535-65535', action: 'allow',
