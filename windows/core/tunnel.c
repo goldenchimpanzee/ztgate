@@ -54,6 +54,7 @@ typedef struct handshake {
 	crypt_ecdh_t *ecdh;
 	uint8_t auth[AUTH_PACKET_LEN];
 	int auth_sent;
+	int next;	/* 서버가 다음 키로 CHALLENGE 를 냈다: 다음 신원의 키로 답한다 (서버 키 회전) */
 } handshake_t;
 
 typedef struct session {
@@ -134,6 +135,16 @@ typedef struct tunnel {
 	int cur_server;
 	uint8_t trbuf[2 + BUF_SIZE];
 	size_t trlen;
+
+	/* 기기 키와 등록 때 받은 서버 공개키. cfg 의 것으로 시작하고, 서버 키 회전을 마치면 다음 신원의 것이
+	 * 된다 (docs/decisions/0013-server-key-rotation.md). 회전을 따르려면 저장된 신원을 고쳐야 하므로
+	 * cfg 가 저장된 신원에서 왔을 때만(dev_ok) 따른다. */
+	uint8_t key[AUTH_KEY_LEN];
+	uint8_t server_pub[VPN_PUB_LEN_WIRE];
+	int has_server_pub;
+	device_t dev;
+	int dev_ok;
+	int rot_noted;		/* 서버가 다음 공개키를 기록했다고 알렸다 (한 번만 적는다) */
 
 	session_t session;
 } tunnel_t;
@@ -1481,6 +1492,46 @@ static void hs_reset(handshake_t *hs)
 	memset(hs, 0, sizeof(*hs));
 }
 
+/* 이 시도에서 답할 기기 키. */
+static const uint8_t *hs_key(const tunnel_t *t, const handshake_t *hs)
+{
+	return hs->next ? t->dev.next_key : t->key;
+}
+
+/* CHALLENGE 의 서버 공개키로 어느 신원으로 답할지 고른다. 등록 때 받은 것이면 지금 신원, 서버 키 회전의
+ * 다음 키면 다음 신원이다. 어느 것도 아니면 -1: 그 공개키로 ID 를 감싸지 않는다. 진짜 서버의 CHALLENGE
+ * 가 따로 오면 그것에 답한다. */
+static int hs_pick(tunnel_t *t, handshake_t *hs, const uint8_t *challenge)
+{
+	const uint8_t *pub = challenge + AUTH_NONCE_LEN;
+
+	hs->next = 0;
+	if (!t->has_server_pub || crypt_equal(t->server_pub, pub, VPN_PUB_LEN)) {
+		return 0;
+	}
+	if (t->dev_ok && t->dev.has_next && crypt_equal(t->dev.next_server_pub, pub, VPN_PUB_LEN)) {
+		hs->next = 1;
+		return 0;
+	}
+	tlog(t, "[HS] the server's key is not the one this device enrolled with; ignoring that challenge");
+	return -1;
+}
+
+/* 서버가 다음 키로 이 기기를 받았다: 회전이 끝났다. 다음 신원을 지금 신원으로 저장하고 앞으로 그것을 쓴다. */
+static void rotate_promote(tunnel_t *t)
+{
+	/* 저장하지 못하면 메모리의 것도 그대로 둔다. 다음 핸드셰이크에서도 다음 신원으로 답한다. */
+	if (device_promote(&t->dev) != DEVICE_OK) {
+		tlog(t, "[rotate] the server switched to its next key, but this device could not save its new identity");
+		return;
+	}
+	memcpy(t->key, t->dev.key, sizeof(t->key));
+	memcpy(t->server_pub, t->dev.server_pub, sizeof(t->server_pub));
+	t->has_server_pub = 1;
+	t->rot_noted = 0;
+	tlog(t, "[rotate] the server switched to its next key; this device now uses its new identity");
+}
+
 /* AUTH: pub_c(64) | nonce(16) | sealed(device_id(16) | posture(8)) | tag(16) | mac(32)
  *
  * challenge 는 CHALLENGE 의 페이로드 nonce(16) | server_pub(64). 기기 ID 와 포스처는 server_pub 과
@@ -1524,7 +1575,7 @@ static int send_hs_auth(tunnel_t *t, handshake_t *hs, const uint8_t *challenge)
 		return -1;
 	}
 
-	if (crypt_hmac(t->cfg->device_key, AUTH_KEY_LEN, auth, AUTH_SIGNED_LEN,
+	if (crypt_hmac(hs_key(t, hs), AUTH_KEY_LEN, auth, AUTH_SIGNED_LEN,
 				body + AUTH_OFF_MAC) < 0) {
 		tlog(t, "[HS] hmac failed");
 		return -1;
@@ -1557,7 +1608,7 @@ static int accept_hs_response(tunnel_t *t, handshake_t *hs, uint8_t *res, int le
 	int ret = -1;
 
 	if (crypt_ecdh_derive(hs->ecdh, res + sizeof(msg_header_t), secret) < 0 ||
-			secure_derive(t->cfg->device_key, secret, hs->auth, res, &keys) < 0) {
+			secure_derive(hs_key(t, hs), secret, hs->auth, res, &keys) < 0) {
 		goto out;
 	}
 
@@ -1580,6 +1631,9 @@ static int accept_hs_response(tunnel_t *t, handshake_t *hs, uint8_t *res, int le
 	t->want = cfg;
 	t->readdress = 0;
 	ret = 0;
+	if (hs->next) {
+		rotate_promote(t);
+	}
 
 out:
 	crypt_wipe(secret, sizeof(secret));
@@ -1601,7 +1655,7 @@ static int deny_verified(const tunnel_t *t, const handshake_t *hs, const uint8_t
 		return 0;
 	}
 
-	if (secure_deny_mac(t->cfg->device_key, body[0],
+	if (secure_deny_mac(hs_key(t, hs), body[0],
 				hs->auth + AUTH_SIGNED_LEN, want) < 0) {
 		return 0;
 	}
@@ -1672,11 +1726,7 @@ static int do_handshake(tunnel_t *t)
 				}
 				hs_emit(t, TUNNEL_DIR_RX, &h, res, n, NULL, 0);
 
-				/* 등록 때 받은 서버 공개키와 다르면 그 공개키로 ID 를 감싸지 않는다. 진짜
-				 * 서버의 CHALLENGE 가 따로 오면 그것에 답한다. */
-				if (t->cfg->has_server_pub &&
-						!crypt_equal(t->cfg->server_pub, body + AUTH_NONCE_LEN, VPN_PUB_LEN)) {
-					tlog(t, "[HS] the server's key is not the one this device enrolled with; ignoring that challenge");
+				if (hs_pick(t, &hs, body) < 0) {
 					continue;
 				}
 
@@ -2342,6 +2392,47 @@ static int pump_tun(tunnel_t *t)
  * 터널 주소가 바뀐 경우만은 그 자리에서 고치지 않는다. 서버의 세션은 예전 주소로 등록돼
  * 있어서, 어댑터만 새 주소로 바꾸면 내가 보내는 패킷이 "세션의 주소가 아닌 출발지"로
  * 버려진다. 다시 핸드셰이크해서 서버가 새 주소로 세션을 열게 한다. */
+/* 서버 키 회전 (ADR 0013). 서버가 다음 키를 알리면 그에 맞춘 다음 신원을 만들어 저장하고, 그 공개키를
+ * ROTATE 로 올린다. 서버가 기록했다고(recorded 가 그 공개키의 SHA-256) 알릴 때까지 keepalive 마다 다시 보낸다.
+ * 저장을 먼저 한다: 올린 뒤에 죽으면 서버는 기록했는데 이 기기는 그 키를 모르게 된다. */
+static void rotate_step(tunnel_t *t, const rot_info_t *rot)
+{
+	session_t *session = &t->session;
+	uint8_t packet[PKT_OVERHEAD + ROTATE_PAYLOAD_LEN];
+	uint8_t want[VPN_HASH_LEN];
+	int n;
+
+	if (!rot->active || !t->dev_ok || !t->has_server_pub) {
+		return;
+	}
+	if (!t->dev.has_next || !crypt_equal(t->dev.next_server_pub, rot->next_pub, VPN_PUB_LEN)) {
+		if (device_next_make(&t->dev, rot->next_pub) != DEVICE_OK) {
+			tlog(t, "[rotate] could not make or save the next identity");
+			return;
+		}
+		t->rot_noted = 0;
+		tlog(t, "[rotate] the server is changing its key; made the next identity");
+	}
+
+	crypt_sha256(t->dev.next_pub, VPN_PUB_LEN, want);
+	if (crypt_equal(want, rot->recorded, VPN_HASH_LEN)) {
+		if (!t->rot_noted) {
+			tlog(t, "[rotate] the server recorded this device's next key");
+			t->rot_noted = 1;
+		}
+		return;
+	}
+
+	memcpy(packet + PKT_HDR_LEN, t->dev.next_pub, ROTATE_PAYLOAD_LEN);
+	n = secure_seal(&session->secure, MSG_TYPE_ROTATE, session->idx, packet, sizeof(packet), ROTATE_PAYLOAD_LEN);
+	if (n < 0) {
+		tlog(t, "[rotate] seal failed");
+		return;
+	}
+	udp_send(t, packet, n);
+	tlog(t, "[rotate] sent this device's next public key");
+}
+
 static void netcfg_refresh(tunnel_t *t, const uint8_t *body, int len, tunnel_packet_t *pkt)
 {
 	net_config_t cfg;
@@ -2357,6 +2448,7 @@ static void netcfg_refresh(tunnel_t *t, const uint8_t *body, int len, tunnel_pac
 	}
 
 	pkt_netcfg(pkt, &cfg);
+	rotate_step(t, &rot);
 
 	if (net_config_equal(&cfg, &t->applied)) {
 		return;
@@ -2440,9 +2532,7 @@ static void rekey_input(tunnel_t *t, uint8_t *res, int n, const msg_header_t *h)
 			return;
 		}
 		hs_emit(t, TUNNEL_DIR_RX, h, res, n, NULL, 0);
-		if (t->cfg->has_server_pub &&
-				!crypt_equal(t->cfg->server_pub, body + AUTH_NONCE_LEN, VPN_PUB_LEN)) {
-			tlog(t, "[HS] the server's key is not the one this device enrolled with; ignoring that challenge");
+		if (hs_pick(t, &session->rk, body) < 0) {
 			return;
 		}
 		if (send_hs_auth(t, &session->rk, body) < 0) {
@@ -2796,6 +2886,8 @@ int tunnel_enroll(const tunnel_config_t *base, const char *code,
 	t->stop_event = stop_event;
 	t->sock = INVALID_SOCKET;
 	t->t0_ms = GetTickCount64();
+	/* 등록 코드에서 뽑은 키로 핸드셰이크한다. 서버 공개키는 아직 모른다 (cfg.has_server_pub 0). */
+	memcpy(t->key, cfg.device_key, sizeof(t->key));
 
 	if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
 		crypt_ecdh_free(mine);
@@ -2853,6 +2945,7 @@ out:
 	crypt_ecdh_free(mine);
 	crypt_wipe(packet, sizeof(packet));
 	crypt_wipe(&cfg, sizeof(cfg));
+	crypt_wipe(t->key, sizeof(t->key));
 
 	return ret;
 }
@@ -2878,6 +2971,14 @@ int tunnel_run(const tunnel_config_t *cfg, HANDLE stop_event)
 	t->cfg = cfg;
 	t->stop_event = stop_event;
 	t->sock = INVALID_SOCKET;
+	memcpy(t->key, cfg->device_key, sizeof(t->key));
+	memcpy(t->server_pub, cfg->server_pub, sizeof(t->server_pub));
+	t->has_server_pub = cfg->has_server_pub;
+	t->dev_ok = device_load(&t->dev) == DEVICE_OK && memcmp(t->dev.id, cfg->device_id, DEVICE_ID_LEN) == 0 &&
+		crypt_equal(t->dev.key, cfg->device_key, AUTH_KEY_LEN);
+	if (!t->dev_ok) {
+		SecureZeroMemory(&t->dev, sizeof(t->dev));
+	}
 
 	t->t0_ms = GetTickCount64();
 
@@ -3134,6 +3235,8 @@ out:
 	nrpt_clear(t);
 	secure_session_close(&session->secure);
 	rekey_clear(session);
+	SecureZeroMemory(t->key, sizeof(t->key));
+	SecureZeroMemory(&t->dev, sizeof(t->dev));
 	if (t->sock != INVALID_SOCKET) {
 		closesocket(t->sock);
 	}

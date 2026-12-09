@@ -16,6 +16,11 @@
 #define DEVICE_REG_KEY	L"key"
 #define DEVICE_REG_SERVER_PUB	L"server_pub"
 #define DEVICE_REG_TPM		L"tpm_key"	/* TPM 키의 이름. 있으면 key 는 없다 */
+/* 서버 키 회전 중의 다음 신원 (device_next_make). 같은 규칙: TPM 이면 next_tpm_key, 아니면 next_key. */
+#define DEVICE_REG_NEXT_KEY		L"next_key"
+#define DEVICE_REG_NEXT_TPM		L"next_tpm_key"
+#define DEVICE_REG_NEXT_SERVER_PUB	L"next_server_pub"
+#define DEVICE_REG_NEXT_PUB		L"next_pub"
 
 /* 신원을 두는 곳. 기본은 지금 로그온한 사용자의 것(HKCU)이다. 서비스는 사용자가 아니라
  * 시스템 계정으로 돌고, 로그온한 사람이 없을 때에도 터널을 열어야 하므로 PC 의 것(HKLM)
@@ -34,33 +39,45 @@ int device_machine_store(void)
 	return device_root == HKEY_LOCAL_MACHINE;
 }
 
-/* TPM 의 비밀키와 서버 공개키로 기기 키를 뽑는다 (secure_static_key 와 같은 값). */
-static int tpm_device_key(device_t *dev)
+/* TPM 의 비밀키(name)와 서버 공개키로 기기 키를 뽑는다 (secure_static_key 와 같은 값). */
+static int tpm_key_for(const wchar_t *name, const uint8_t server_pub[VPN_PUB_LEN], uint8_t key[AUTH_KEY_LEN])
 {
 	uint8_t pub[VPN_PUB_LEN], secret[VPN_SECRET_LEN];
-	int ret = -1;
+	int ret;
 
-	if (!dev->has_server_pub ||
-			tpm_public(device_machine_store(), dev->tpm_name, pub) < 0 ||
-			tpm_ecdh(device_machine_store(), dev->tpm_name, dev->server_pub, secret) < 0) {
+	if (tpm_public(device_machine_store(), name, pub) < 0 ||
+			tpm_ecdh(device_machine_store(), name, server_pub, secret) < 0) {
 		return -1;
 	}
-	ret = secure_static_key_from_secret(secret, pub, dev->server_pub, dev->key);
+	ret = secure_static_key_from_secret(secret, pub, server_pub, key);
 	crypt_wipe(secret, sizeof(secret));
 	return ret;
 }
 
-int device_tpm_begin(device_t *dev, uint8_t pub[VPN_PUB_LEN_WIRE])
+static int tpm_device_key(device_t *dev)
+{
+	return dev->has_server_pub ? tpm_key_for(dev->tpm_name, dev->server_pub, dev->key) : -1;
+}
+
+/* TPM 에 새 이름으로 키를 만든다. 공개키를 pub 에. */
+static int tpm_make(wchar_t name[40], uint8_t pub[VPN_PUB_LEN_WIRE])
 {
 	uint8_t r[4];
 
 	if (!tpm_available() || crypt_random(r, sizeof(r)) < 0) {
 		return -1;
 	}
-	swprintf(dev->tpm_name, sizeof(dev->tpm_name) / sizeof(dev->tpm_name[0]), L"%ls-%02x%02x%02x%02x",
-			TPM_KEY_NAME, r[0], r[1], r[2], r[3]);
-	if (tpm_create(device_machine_store(), dev->tpm_name, pub) < 0) {
-		dev->tpm_name[0] = L'\0';
+	swprintf(name, 40, L"%ls-%02x%02x%02x%02x", TPM_KEY_NAME, r[0], r[1], r[2], r[3]);
+	if (tpm_create(device_machine_store(), name, pub) < 0) {
+		name[0] = L'\0';
+		return -1;
+	}
+	return 0;
+}
+
+int device_tpm_begin(device_t *dev, uint8_t pub[VPN_PUB_LEN_WIRE])
+{
+	if (tpm_make(dev->tpm_name, pub) < 0) {
 		return -1;
 	}
 	dev->tpm = 1;
@@ -132,6 +149,51 @@ static int key_unprotect(const BYTE *sealed, DWORD sealed_len, uint8_t *key)
 	return ret;
 }
 
+/* 다음 신원을 읽는다. 없거나 읽을 수 없으면 없는 것으로 친다 — 지금 신원으로는 계속 붙는다. 다음 서버
+ * 공개키가 지금 것과 같으면 바꾸기를 마친 뒤 지우지 못한 것이라 쓰지 않는다. */
+static void next_load(device_t *dev)
+{
+	BYTE sealed[1024];
+	DWORD len;
+
+	len = sizeof(dev->next_server_pub);
+	if (RegGetValueW(device_root, DEVICE_REG_PATH, DEVICE_REG_NEXT_SERVER_PUB, RRF_RT_REG_BINARY, NULL,
+				dev->next_server_pub, &len) != ERROR_SUCCESS || len != sizeof(dev->next_server_pub) ||
+			(dev->has_server_pub && memcmp(dev->next_server_pub, dev->server_pub, sizeof(dev->server_pub)) == 0)) {
+		goto none;
+	}
+	len = sizeof(dev->next_pub);
+	if (RegGetValueW(device_root, DEVICE_REG_PATH, DEVICE_REG_NEXT_PUB, RRF_RT_REG_BINARY, NULL,
+				dev->next_pub, &len) != ERROR_SUCCESS || len != sizeof(dev->next_pub)) {
+		goto none;
+	}
+	len = sizeof(dev->next_tpm_name);
+	if (RegGetValueW(device_root, DEVICE_REG_PATH, DEVICE_REG_NEXT_TPM, RRF_RT_REG_SZ, NULL,
+				dev->next_tpm_name, &len) == ERROR_SUCCESS && dev->next_tpm_name[0] != L'\0') {
+		dev->next_tpm = 1;
+		if (tpm_key_for(dev->next_tpm_name, dev->next_server_pub, dev->next_key) < 0) {
+			goto none;
+		}
+	}
+	else {
+		len = sizeof(sealed);
+		if (RegGetValueW(device_root, DEVICE_REG_PATH, DEVICE_REG_NEXT_KEY, RRF_RT_REG_BINARY, NULL,
+					sealed, &len) != ERROR_SUCCESS || key_unprotect(sealed, len, dev->next_key) < 0) {
+			goto none;
+		}
+	}
+	dev->has_next = 1;
+	return;
+
+none:
+	SecureZeroMemory(dev->next_key, sizeof(dev->next_key));
+	memset(dev->next_server_pub, 0, sizeof(dev->next_server_pub));
+	memset(dev->next_pub, 0, sizeof(dev->next_pub));
+	dev->next_tpm = 0;
+	dev->next_tpm_name[0] = L'\0';
+	dev->has_next = 0;
+}
+
 int device_load(device_t *out)
 {
 	BYTE sealed[1024];
@@ -186,6 +248,7 @@ int device_load(device_t *out)
 		SecureZeroMemory(out, sizeof(*out));
 		return DEVICE_ERROR;
 	}
+	next_load(out);
 
 	return DEVICE_OK;
 }
@@ -204,6 +267,7 @@ int device_save(const device_t *dev)
 {
 	DATA_BLOB sealed = { 0 };
 	wchar_t old_tpm[40] = L"";
+	wchar_t old_next_tpm[40] = L"";
 	DWORD old_len = sizeof(old_tpm);
 	HKEY reg = NULL;
 	int ret = DEVICE_ERROR;
@@ -212,8 +276,11 @@ int device_save(const device_t *dev)
 	if (!dev->tpm && key_protect(dev->key, &sealed) < 0) {
 		goto out;
 	}
-	/* 갈아 치우는 신원이 쓰던 TPM 키는 저장이 끝난 뒤 지운다. */
+	/* 갈아 치우는 신원이 쓰던 TPM 키는 저장이 끝난 뒤 지운다. 다음 신원의 것도 (회전을 마쳐 지금 신원이
+	 * 됐으면 이름이 같아 남는다). */
 	RegGetValueW(device_root, DEVICE_REG_PATH, DEVICE_REG_TPM, RRF_RT_REG_SZ, NULL, old_tpm, &old_len);
+	old_len = sizeof(old_next_tpm);
+	RegGetValueW(device_root, DEVICE_REG_PATH, DEVICE_REG_NEXT_TPM, RRF_RT_REG_SZ, NULL, old_next_tpm, &old_len);
 
 	if (RegCreateKeyExW(device_root, DEVICE_REG_PATH, 0, NULL, 0,
 			KEY_SET_VALUE | KEY_QUERY_VALUE, NULL, &reg, NULL) != ERROR_SUCCESS) {
@@ -253,9 +320,17 @@ int device_save(const device_t *dev)
 		}
 	}
 
+	RegDeleteValueW(reg, DEVICE_REG_NEXT_KEY);
+	RegDeleteValueW(reg, DEVICE_REG_NEXT_TPM);
+	RegDeleteValueW(reg, DEVICE_REG_NEXT_SERVER_PUB);
+	RegDeleteValueW(reg, DEVICE_REG_NEXT_PUB);
+
 	ret = DEVICE_OK;
 	if (old_tpm[0] != L'\0' && (!dev->tpm || wcscmp(old_tpm, dev->tpm_name) != 0)) {
 		tpm_delete(device_machine_store(), old_tpm);
+	}
+	if (old_next_tpm[0] != L'\0' && (!dev->tpm || wcscmp(old_next_tpm, dev->tpm_name) != 0)) {
+		tpm_delete(device_machine_store(), old_next_tpm);
 	}
 
 out:
@@ -267,6 +342,111 @@ out:
 	}
 
 	return ret;
+}
+
+int device_next_make(device_t *dev, const uint8_t next_server_pub[VPN_PUB_LEN_WIRE])
+{
+	device_t n = *dev;
+	DATA_BLOB sealed = { 0 };
+	wchar_t old[40] = L"";
+	DWORD old_len = sizeof(old);
+	HKEY reg = NULL;
+	int ret = DEVICE_ERROR;
+
+	memcpy(n.next_server_pub, next_server_pub, sizeof(n.next_server_pub));
+	n.next_tpm = 0;
+	n.next_tpm_name[0] = L'\0';
+	/* 지금 신원이 TPM 에 있으면 다음 것도 TPM 에 둔다. 비밀키는 TPM 밖으로 나오지 않는다. */
+	if (dev->tpm) {
+		if (tpm_make(n.next_tpm_name, n.next_pub) < 0) {
+			goto out;
+		}
+		n.next_tpm = 1;
+		if (tpm_key_for(n.next_tpm_name, next_server_pub, n.next_key) < 0) {
+			goto out;
+		}
+	}
+	else {
+		/* 리눅스 클라이언트처럼 비밀키는 남기지 않고 뽑은 기기 키만 DPAPI 로 감싸 둔다. */
+		crypt_ecdh_t *e = crypt_ecdh_new(n.next_pub);
+		const int r = e == NULL ? -1 : secure_static_key(e, next_server_pub, n.next_pub, next_server_pub, n.next_key);
+
+		crypt_ecdh_free(e);
+		if (r < 0 || key_protect(n.next_key, &sealed) < 0) {
+			goto out;
+		}
+	}
+
+	RegGetValueW(device_root, DEVICE_REG_PATH, DEVICE_REG_NEXT_TPM, RRF_RT_REG_SZ, NULL, old, &old_len);
+	if (RegCreateKeyExW(device_root, DEVICE_REG_PATH, 0, NULL, 0,
+			KEY_SET_VALUE | KEY_QUERY_VALUE, NULL, &reg, NULL) != ERROR_SUCCESS) {
+		goto out;
+	}
+	if (n.next_tpm) {
+		if (RegSetValueExW(reg, DEVICE_REG_NEXT_TPM, 0, REG_SZ, (const BYTE *)n.next_tpm_name,
+					(DWORD)((wcslen(n.next_tpm_name) + 1) * sizeof(wchar_t))) != ERROR_SUCCESS) {
+			goto out;
+		}
+		RegDeleteValueW(reg, DEVICE_REG_NEXT_KEY);
+	}
+	else {
+		if (RegSetValueExW(reg, DEVICE_REG_NEXT_KEY, 0, REG_BINARY, sealed.pbData, sealed.cbData) != ERROR_SUCCESS) {
+			goto out;
+		}
+		RegDeleteValueW(reg, DEVICE_REG_NEXT_TPM);
+	}
+	if (RegSetValueExW(reg, DEVICE_REG_NEXT_PUB, 0, REG_BINARY, n.next_pub, sizeof(n.next_pub)) != ERROR_SUCCESS ||
+			RegSetValueExW(reg, DEVICE_REG_NEXT_SERVER_PUB, 0, REG_BINARY, n.next_server_pub,
+				sizeof(n.next_server_pub)) != ERROR_SUCCESS) {
+		goto out;
+	}
+
+	n.has_next = 1;
+	ret = DEVICE_OK;
+	/* 앞서 만든 다음 신원의 TPM 키는 이제 쓰지 않는다. 지금 신원의 것이면 남긴다. */
+	if (old[0] != L'\0' && wcscmp(old, n.next_tpm_name) != 0 && (!dev->tpm || wcscmp(old, dev->tpm_name) != 0)) {
+		tpm_delete(device_machine_store(), old);
+	}
+	*dev = n;
+
+out:
+	if (ret != DEVICE_OK && n.next_tpm) {
+		tpm_delete(device_machine_store(), n.next_tpm_name);
+	}
+	if (reg) {
+		RegCloseKey(reg);
+	}
+	if (sealed.pbData) {
+		LocalFree(sealed.pbData);
+	}
+	SecureZeroMemory(&n, sizeof(n));
+
+	return ret;
+}
+
+int device_promote(device_t *dev)
+{
+	device_t n;
+
+	if (!dev->has_next) {
+		return DEVICE_ERROR;
+	}
+	memset(&n, 0, sizeof(n));
+	memcpy(n.id, dev->id, sizeof(n.id));
+	memcpy(n.key, dev->next_key, sizeof(n.key));
+	memcpy(n.server_pub, dev->next_server_pub, sizeof(n.server_pub));
+	n.has_server_pub = 1;
+	n.tpm = dev->next_tpm;
+	wcscpy_s(n.tpm_name, sizeof(n.tpm_name) / sizeof(n.tpm_name[0]), dev->next_tpm_name);
+
+	if (device_save(&n) != DEVICE_OK) {
+		SecureZeroMemory(&n, sizeof(n));
+		return DEVICE_ERROR;
+	}
+	*dev = n;
+	SecureZeroMemory(&n, sizeof(n));
+
+	return DEVICE_OK;
 }
 
 int device_enroll(device_t *out)
