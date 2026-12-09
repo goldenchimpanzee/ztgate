@@ -1,6 +1,8 @@
 #include <windows.h>
 #include <winhttp.h>
 #include <bcrypt.h>
+#include <softpub.h>
+#include <wintrust.h>
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -15,6 +17,8 @@
 #pragma comment(lib, "winhttp.lib")
 #pragma comment(lib, "version.lib")
 #pragma comment(lib, "bcrypt.lib")
+#pragma comment(lib, "wintrust.lib")
+#pragma comment(lib, "crypt32.lib")
 
 #define MANIFEST_MAX	(16 * 1024)
 #define MSI_MAX		(64 * 1024 * 1024)
@@ -273,6 +277,85 @@ static int str_field(const char *s, const json_tok_t *t, const char *key, char *
 	return i < 0 ? -1 : json_string(s, t, i, out, cap);
 }
 
+int update_signer(const wchar_t *path, wchar_t *subject, size_t cap)
+{
+	GUID action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+	WINTRUST_FILE_INFO fi;
+	WINTRUST_DATA wd;
+	CRYPT_PROVIDER_DATA *pd;
+	CRYPT_PROVIDER_SGNR *sg;
+	CRYPT_PROVIDER_CERT *pc;
+	LONG st;
+	int ret = -1;
+
+	memset(&fi, 0, sizeof(fi));
+	fi.cbStruct = sizeof(fi);
+	fi.pcwszFilePath = path;
+	memset(&wd, 0, sizeof(wd));
+	wd.cbStruct = sizeof(wd);
+	wd.dwUIChoice = WTD_UI_NONE;
+	/* 업데이트는 오프라인일 때도 돈다. 폐지 확인 때문에 늘 실패하지 않게 받지 않고, 캐시만 쓴다. */
+	wd.fdwRevocationChecks = WTD_REVOKE_NONE;
+	wd.dwProvFlags = WTD_CACHE_ONLY_URL_RETRIEVAL;
+	wd.dwUnionChoice = WTD_CHOICE_FILE;
+	wd.pFile = &fi;
+	wd.dwStateAction = WTD_STATEACTION_VERIFY;
+
+	st = WinVerifyTrust((HWND)INVALID_HANDLE_VALUE, &action, &wd);
+	if (st == TRUST_E_NOSIGNATURE || st == TRUST_E_SUBJECT_FORM_UNKNOWN || st == TRUST_E_PROVIDER_UNKNOWN) {
+		ret = 0;
+	} else if (st == ERROR_SUCCESS) {
+		pd = WTHelperProvDataFromStateData(wd.hWVTStateData);
+		sg = pd != NULL ? WTHelperGetProvSignerFromChain(pd, 0, FALSE, 0) : NULL;
+		pc = sg != NULL ? WTHelperGetProvCertFromChain(sg, 0) : NULL;
+		if (pc != NULL && CertNameToStrW(X509_ASN_ENCODING, &pc->pCert->pCertInfo->Subject, CERT_X500_NAME_STR,
+				subject, (DWORD)cap) > 1) {
+			ret = 1;
+		}
+	}
+	wd.dwStateAction = WTD_STATEACTION_CLOSE;
+	WinVerifyTrust((HWND)INVALID_HANDLE_VALUE, &action, &wd);
+	return ret;
+}
+
+int update_signer_ok(int mine, const wchar_t *mine_subject, int msi, const wchar_t *msi_subject)
+{
+	/* 이 서비스의 서명이 없거나 맞지 않으면 (서명 없이 빌드한 판) 매니페스트의 서명만으로 정한다. */
+	if (mine != 1) {
+		return 1;
+	}
+	return msi == 1 && wcscmp(mine_subject, msi_subject) == 0;
+}
+
+/* 받은 MSI 를 설치해도 되는가 (update_signer_ok). 안 되면 까닭을 남긴다. */
+static int signer_allows(const wchar_t *msi, update_log_fn log)
+{
+	wchar_t self[MAX_PATH], mine_subject[512] = L"", msi_subject[512] = L"";
+	int mine, got;
+
+	if (GetModuleFileNameW(NULL, self, MAX_PATH) == 0) {
+		log("update: cannot find this program's file, not installing");
+		return 0;
+	}
+	mine = update_signer(self, mine_subject, 512);
+	if (mine != 1) {
+		return 1;
+	}
+	got = update_signer(msi, msi_subject, 512);
+	if (update_signer_ok(mine, mine_subject, got, msi_subject)) {
+		return 1;
+	}
+	if (got == 0) {
+		log("update: this service is code signed but the installer is not, not installing");
+	} else if (got < 0) {
+		log("update: the installer's code signature does not verify, not installing");
+	} else {
+		log("update: the installer is signed by \"%ls\", not by \"%ls\" like this service, not installing",
+				msi_subject, mine_subject);
+	}
+	return 0;
+}
+
 int update_check(const wchar_t *manifest_url, int allow_http, const uint8_t (*keys)[UPDATE_PUB_LEN], int n_keys,
 		update_log_fn log)
 {
@@ -345,6 +428,11 @@ int update_check(const wchar_t *manifest_url, int allow_http, const uint8_t (*ke
 	}
 	CloseHandle(f);
 
+	if (!signer_allows(file, log)) {
+		DeleteFileW(file);
+		goto out;
+	}
+
 	/* msiexec 는 따로 돈다. MSI 가 이 서비스를 멈추고 새 것으로 다시 띄운다. */
 	mark_tried(version);
 	swprintf(cmd, sizeof(cmd) / sizeof(cmd[0]), L"msiexec.exe /i \"%ls\" /qn /norestart /l*v \"%ls.log\"", file, file);
@@ -386,6 +474,47 @@ static int st_report(const char *name, int ok)
 	return !ok;
 }
 
+/* 실제 파일의 Authenticode. 이 실행 파일은 0 이나 1 이어야 하고, ZTGATE_SELFTEST_SIGNED 의 파일은 1,
+ * 그 사본의 가운데 한 바이트를 바꾸면 -1 이다. */
+static int signer_file_tests(void)
+{
+	wchar_t self[MAX_PATH], subject[512], path[MAX_PATH], dir[MAX_PATH], copy[MAX_PATH];
+	HANDLE f;
+	LARGE_INTEGER size, mid;
+	DWORD n;
+	uint8_t b;
+	int failed = 0, r;
+
+	GetModuleFileNameW(NULL, self, MAX_PATH);
+	r = update_signer(self, subject, 512);
+	failed |= st_report(r == 1 ? "signer: this program, signed" : "signer: this program, unsigned", r >= 0);
+
+	if (GetEnvironmentVariableW(L"ZTGATE_SELFTEST_SIGNED", path, MAX_PATH) == 0) {
+		return failed;
+	}
+	failed |= st_report("signer: signed file", update_signer(path, subject, 512) == 1);
+	GetTempPathW(MAX_PATH, dir);
+	if (GetTempFileNameW(dir, L"zts", 0, copy) == 0 || !CopyFileW(path, copy, FALSE)) {
+		return failed | st_report("signer: copy for tampering", 0);
+	}
+	f = CreateFileW(copy, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+	if (f == INVALID_HANDLE_VALUE || !GetFileSizeEx(f, &size)) {
+		if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
+		DeleteFileW(copy);
+		return failed | st_report("signer: copy for tampering", 0);
+	}
+	mid.QuadPart = size.QuadPart / 2;
+	SetFilePointerEx(f, mid, NULL, FILE_BEGIN);
+	ReadFile(f, &b, 1, &n, NULL);
+	b ^= 0xff;
+	SetFilePointerEx(f, mid, NULL, FILE_BEGIN);
+	WriteFile(f, &b, 1, &n, NULL);
+	CloseHandle(f);
+	failed |= st_report("signer: tampered file", update_signer(copy, subject, 512) == -1);
+	DeleteFileW(copy);
+	return failed;
+}
+
 int update_selftest(void)
 {
 	uint8_t k[3][UPDATE_PUB_LEN];	/* a, b, a — k + 1 부터 둘이면 [b, a] */
@@ -409,5 +538,12 @@ int update_selftest(void)
 	failed |= st_report("update: another key", update_verify("0.9.3", st_sha, st_sig, keys + 1, 1) == 0);
 	failed |= st_report("update: second of two keys", update_verify("0.9.3", st_sha, st_sig, keys + 1, 2) == 1);
 	failed |= st_report("update: no key", update_verify("0.9.3", st_sha, st_sig, keys, 0) == 0);
+
+	failed |= st_report("signer: unsigned service", update_signer_ok(0, L"", 0, L"") == 1);
+	failed |= st_report("signer: same subject", update_signer_ok(1, L"CN=a", 1, L"CN=a") == 1);
+	failed |= st_report("signer: another subject", update_signer_ok(1, L"CN=a", 1, L"CN=b") == 0);
+	failed |= st_report("signer: unsigned installer", update_signer_ok(1, L"CN=a", 0, L"") == 0);
+	failed |= st_report("signer: bad installer", update_signer_ok(1, L"CN=a", -1, L"") == 0);
+	failed |= signer_file_tests();
 	return failed;
 }

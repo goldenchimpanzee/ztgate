@@ -536,6 +536,26 @@ jobs:
               exit 1
           }
 
+      # 자동 업데이트의 Authenticode 확인 (update_signer). 이 러너만 믿는 코드 서명 인증서를 만들어 vpn_client 의
+      # 사본에 서명하고, selftest 가 그것을 받고 한 바이트 바꾼 사본은 거절하는지 본다.
+      - name: Authenticode check of the updater (throwaway certificate)
+        shell: pwsh
+        run: |
+          $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=ztgate CI' -CertStoreLocation Cert:\CurrentUser\My
+          $root = New-Object System.Security.Cryptography.X509Certificates.X509Store('Root', 'LocalMachine')
+          $root.Open('ReadWrite'); $root.Add($cert); $root.Close()
+          $pub = New-Object System.Security.Cryptography.X509Certificates.X509Store('TrustedPublisher', 'LocalMachine')
+          $pub.Open('ReadWrite'); $pub.Add($cert); $pub.Close()
+          $signed = Join-Path $env:RUNNER_TEMP 'signed-vpn_client.exe'
+          Copy-Item windows\build\Release\vpn_client.exe $signed
+          $r = Set-AuthenticodeSignature -FilePath $signed -Certificate $cert -HashAlgorithm SHA256
+          if ($r.Status -ne 'Valid') { throw "signing failed: $($r.Status) $($r.StatusMessage)" }
+          $env:ZTGATE_SELFTEST_SIGNED = $signed
+          $out = (& windows\build\Release\vpn_client.exe selftest 2>&1 | Out-String)
+          $code = $LASTEXITCODE
+          $out -split "`n" | Where-Object { $_ -match '^signer:' }
+          if ($code -ne 0 -or $out -notmatch 'signer: signed file +ok' -or $out -notmatch 'signer: tampered file +ok') { exit 1 }
+
       # wintun.dll 은 WireGuard LLC 의 바이너리라, 함께 내보낼 때 그 라이선스도 옆에 둔다.
       - name: Put the Wintun license next to wintun.dll
         shell: pwsh
