@@ -38,6 +38,7 @@ CString TypeName(const tunnel_packet_t &p)
 	case MSG_TYPE_DISCONNECT:	return _T("DISCONNECT");
 	case MSG_TYPE_VERSION:		return _T("VERSION");
 	case MSG_TYPE_REKEY:		return _T("REKEY");
+	case MSG_TYPE_ROTATE:		return _T("ROTATE");
 	default:			return _T("-");
 	}
 }

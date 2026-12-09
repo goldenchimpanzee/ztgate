@@ -2403,6 +2403,8 @@ static void rotate_step(tunnel_t *t, const rot_info_t *rot)
 	session_t *session = &t->session;
 	uint8_t packet[PKT_OVERHEAD + ROTATE_PAYLOAD_LEN];
 	uint8_t want[VPN_HASH_LEN];
+	tunnel_packet_t pkt;
+	uint64_t counter;
 	int n;
 
 	if (!rot->active || !t->dev_ok || !t->has_server_pub) {
@@ -2427,6 +2429,7 @@ static void rotate_step(tunnel_t *t, const rot_info_t *rot)
 	}
 
 	memcpy(packet + PKT_HDR_LEN, t->dev.next_pub, ROTATE_PAYLOAD_LEN);
+	counter = session->secure.tx_counter;
 	n = secure_seal(&session->secure, MSG_TYPE_ROTATE, session->idx, packet, sizeof(packet), ROTATE_PAYLOAD_LEN);
 	if (n < 0) {
 		tlog(t, "[rotate] seal failed");
@@ -2434,6 +2437,16 @@ static void rotate_step(tunnel_t *t, const rot_info_t *rot)
 	}
 	udp_send(t, packet, n);
 	tlog(t, "[rotate] sent this device's next public key");
+
+	/* 진단 창에는 헤더만 올린다 (공개키는 비밀이 아니지만 덤프할 까닭도 없다). */
+	pkt_init(t, &pkt, TUNNEL_DIR_TX, TUNNEL_PASS);
+	pkt.msg_type = MSG_TYPE_ROTATE;
+	pkt.session_idx = session->idx;
+	pkt.has_counter = 1;
+	pkt.counter = counter;
+	pkt.wire_len = (uint32_t)n;
+	pkt_snap(&pkt, packet, PKT_HDR_LEN);
+	pkt_emit(t, &pkt);
 }
 
 static void netcfg_refresh(tunnel_t *t, const uint8_t *body, int len, tunnel_packet_t *pkt)
