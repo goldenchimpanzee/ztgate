@@ -225,6 +225,8 @@ sudo ztgate-backup restore <파일>                 # 지금 설정을 백업해
 
    등록하면 서비스 `ztgate-connector` 가 켜집니다. 커넥터 장비를 재부팅하거나 서버를 다시 시작해도 이 서비스가 서버에 다시 연결합니다. 초대 링크 대신 `enroll <서버> <포트> <코드>` 로 등록해도 됩니다. UDP 가 막힌 곳이면 `--tcp` 를 붙입니다.
 
+커넥터 장비가 멈추는 동안에도 그 대역을 쓰게 하려면, 다른 장비에 같은 대역으로 커넥터를 한 대 더 등록합니다. 서버가 살아 있는 커넥터로 나눠 보내고, 하나가 멈추면 25초 안에 다른 커넥터로 옮깁니다. 그때 이어져 있던 연결은 끊기고 다시 맺어집니다.
+
 커넥터의 신원(`/var/lib/ztgate-connector/device`)과 설정(`/etc/ztgate-connector/connector.env`)은 패키지를 지워도 남습니다. 커넥터를 그만 쓰려면 `sudo ztgate-connector unenroll --yes` 를 실행하고, 서버에서도 그 기기를 지웁니다.
 
 ## Windows PC 에 배포하기
