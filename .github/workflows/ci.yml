@@ -590,6 +590,72 @@ jobs:
   # 태그를 올리면 그 커밋으로 모든 작업이 다시 돌고, 하나도 빠짐없이 통과해야 릴리스가 생긴다. 올리는 파일은
   # 각 작업이 만든 산출물 그대로이고, 안내서는 저장소에 커밋된 PDF 다 (guide 작업이 원본과 맞는지 봤다).
   # 릴리스 설명은 CHANGELOG 에서 그 버전의 절이다.
+  # 서명한 apt / dnf 저장소 (tools/repo). 매번 버리는 키로 만들어 apt 와 dnf 가 설치하고, 다른 키와 바뀐
+  # 패키지는 거절하는지 본다. 태그이고 저장소 Secrets 에 ZTGATE_REPO_GPG_KEY(암호 없는 비밀키, armor)가
+  # 있으면 그 키로 GitHub Pages 용 사이트를 만들어 올린다. 키가 없으면 그 단계만 건너뛴다.
+  repo:
+    needs: [deb, rpm, connector]
+    runs-on: ubuntu-24.04
+    outputs:
+      site: ${{ steps.site.outputs.built }}
+    env:
+      HAS_REPO_KEY: ${{ secrets.ZTGATE_REPO_GPG_KEY != '' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: ztgate-{server-deb,server-rpm,connector}
+          merge-multiple: true
+          path: pkg
+
+      - name: Tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq rpm createrepo-c > /dev/null
+          ls -l pkg
+
+      - name: Throwaway key, install with apt and dnf (tools/repo/check_repo.sh)
+        run: tools/repo/check_repo.sh pkg
+
+      - name: Signed site for GitHub Pages
+        id: site
+        if: startsWith(github.ref, 'refs/tags/v') && env.HAS_REPO_KEY == 'true'
+        env:
+          ZTGATE_REPO_GPG_KEY: ${{ secrets.ZTGATE_REPO_GPG_KEY }}
+        run: |
+          export GNUPGHOME=$(mktemp -d)
+          printf '%s\n' "$ZTGATE_REPO_GPG_KEY" | gpg --batch --quiet --import
+          key=$(gpg --batch --list-secret-keys --with-colons | awk -F: '/^fpr/ { print $10; exit }')
+          ZTGATE_REPO_KEY=$key ZTGATE_REPO_URL="https://${GITHUB_REPOSITORY_OWNER}.github.io/${GITHUB_REPOSITORY#*/}" \
+              tools/repo/build_repo.sh pkg site
+          rm -rf "$GNUPGHOME"
+          echo built=true >> "$GITHUB_OUTPUT"
+
+      - if: steps.site.outputs.built == 'true'
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+      - name: No signing key
+        if: startsWith(github.ref, 'refs/tags/v') && env.HAS_REPO_KEY != 'true'
+        run: echo "::warning title=package repo::no ZTGATE_REPO_GPG_KEY secret; the apt / dnf repo was not published"
+
+  # 저장소 설정의 Pages 원본이 "GitHub Actions" 여야 한다. 릴리스가 만들어진 뒤에만 올린다.
+  pages:
+    if: needs.repo.outputs.site == 'true'
+    needs: [repo, release]
+    runs-on: ubuntu-24.04
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@v4
+
   release:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [server, guide, sanitize, fuzz, idp, docker, bench, deb, rpm, deploy-deb, deploy-rpm, connector, windows]

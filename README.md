@@ -440,6 +440,26 @@ sudo ztgate setup --public-address vpn.example.com      # 설정, 방화벽 포�
 
 서버는 root 가 아닌 시스템 계정 `ztgate` 로 돌고, 받는 힘은 `CAP_NET_ADMIN`(tun)과 `CAP_NET_BIND_SERVICE`(낮은 TCP 포트)뿐입니다 ([0011](docs/decisions/0011-server-runs-as-ztgate.md)). tun 주소와 전달 규칙은 root 로 따로 붙이고, `ProtectSystem=strict`로 파일 시스템을 읽기 전용으로 만든 뒤 `/etc/ztgate`(ztgate 소유)와 로그 디렉터리만 쓰게 엽니다. 콘솔의 계정과 토큰은 서버가 쓰지 못하는 `/etc/ztgate-console`(root)에 있습니다. 설정이 틀려 서버가 스스로 1로 끝나면 다시 올리지 않고, 그 밖의 이유로 죽으면 2초 뒤에 다시 올립니다.
 
+#### 서명한 패키지 저장소 (apt / dnf)
+
+파일을 받아 까는 대신 패키지 저장소를 더하면 `apt upgrade` / `dnf upgrade` 로 새 버전을 받습니다. 저장소는 릴리스 때 CI 가 GitHub Pages 에 만듭니다 (`tools/repo/build_repo.sh`). apt 는 `InRelease` 의 GPG 서명을, dnf 는 `repomd.xml` 의 서명과 패키지마다의 rpm 서명을 모두 확인합니다 (`repo_gpgcheck=1`, `gpgcheck=1`).
+
+```bash
+# Debian, Ubuntu
+sudo install -d /etc/apt/keyrings
+sudo curl -fsSo /etc/apt/keyrings/ztgate.gpg https://goldenchimpanzee.github.io/ztgate/ztgate.gpg
+sudo curl -fsSo /etc/apt/sources.list.d/ztgate.sources https://goldenchimpanzee.github.io/ztgate/ztgate.sources
+sudo apt update && sudo apt install ztgate-server        # 커넥터 장비는 ztgate-connector
+
+# Rocky, RHEL 9
+sudo curl -fsSo /etc/yum.repos.d/ztgate.repo https://goldenchimpanzee.github.io/ztgate/ztgate.repo
+sudo dnf install ztgate-server                           # 처음 한 번 공개키의 지문을 묻는다
+```
+
+공개키를 처음 받을 때는 TLS 만 믿게 됩니다. 지문은 릴리스 노트의 것과 `gpg --show-keys ztgate.gpg` 로 맞춰 봅니다.
+
+저장소를 내는 쪽은 서명 키를 한 번 만들어 저장소 Secrets 의 `ZTGATE_REPO_GPG_KEY` 에 비밀키(armor, 암호 없음)를 넣고, 저장소 설정의 Pages 원본을 "GitHub Actions" 로 둡니다. 키가 없으면 CI 의 `repo` 작업은 버리는 키로 저장소를 만들어 시험만 하고 올리지 않습니다. 시험은 `tools/repo/check_repo.sh` 로, 컨테이너의 apt 와 dnf 가 그 저장소에서 설치하는지, 다른 키로 서명한 저장소와 한 바이트 바뀐 rpm 을 거절하는지 봅니다.
+
 ### 일상 운영
 
 | 하려는 일 | 방법 |
