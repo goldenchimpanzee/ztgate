@@ -16,6 +16,7 @@
 #include "tunnel.h"
 #include "dpop.h"
 #include "device.h"
+#include "wfp.h"
 
 #define HS_TIMEOUT_MSEC 1000
 #define HS_RETRY 5
@@ -125,6 +126,7 @@ typedef struct tunnel {
 	int n_addrs;
 	/* 전체 터널(서버가 0.0.0.0/0 을 내려 줬다). pins 는 서버 주소마다 터널을 켜기 전의 길로 고정한 /32 다. */
 	int full;
+	int v6_blocked;	/* 전체 터널 동안 IPv6 를 막고 있다 (full_block_ipv6) */
 	MIB_IPFORWARD_ROW2 pins[TUNNEL_SERVERS_MAX];
 	int n_pins;
 	int cur_server;
@@ -427,7 +429,32 @@ static void full_off(tunnel_t *t)
 	}
 	t->n_pins = 0;
 	t->full = 0;
+	if (t->v6_blocked) {
+		wfp_clear_ipv6();
+		t->v6_blocked = 0;
+		tlog(t, "[cfg] ipv6 outside the tunnel allowed again");
+	}
 	tlog(t, "[cfg] full tunnel off");
+}
+
+/* 터널은 IPv4 만 싣는다. 전체 터널 동안 터널 밖으로 나가는 IPv6 를 막는다 (wfp_block_ipv6). IPv6 로 적은
+ * 서버 주소는 남긴다. 막지 못하면 그렇다고 알리고 IPv4 전체 터널은 그대로 둔다 (전에도 IPv6 는 밖으로 갔다). */
+static void full_block_ipv6(tunnel_t *t)
+{
+	IN6_ADDR keep[TUNNEL_SERVERS_MAX];
+	int i, n = 0;
+
+	for (i = 0; i < t->n_addrs && n < TUNNEL_SERVERS_MAX; i++) {
+		if (t->addrs[i].si_family == AF_INET6) {
+			keep[n++] = t->addrs[i].Ipv6.sin6_addr;
+		}
+	}
+	if (wfp_block_ipv6(keep, n) != 0) {
+		tlog(t, "[cfg] full tunnel: ipv6 outside the tunnel is NOT blocked (WFP failed)");
+		return;
+	}
+	t->v6_blocked = 1;
+	tlog(t, "[cfg] full tunnel: ipv6 outside the tunnel blocked (%d ipv6 server(s) kept)", n);
 }
 
 /* 서버로 가는 길을 지금의 길에 /32 로 고정한 뒤 나머지를 터널로 돌린다. 고정하지 못한 서버가 있으면
@@ -483,6 +510,7 @@ static void full_on(tunnel_t *t)
 		}
 	}
 	tlog(t, "[cfg] full tunnel on (%d server routes pinned)", t->n_pins);
+	full_block_ipv6(t);
 	return;
 
 undo:

@@ -113,6 +113,7 @@
     <ClCompile Include="..\core\dpop.c" />
     <ClCompile Include="..\core\crypt.c" />
     <ClCompile Include="..\core\secdir.c" />
+    <ClCompile Include="..\core\wfp.c" />
     <ClCompile Include="..\core\device.c" />
     <ClCompile Include="..\core\preset.c" />
     <ClCompile Include="..\..\lib\common\src\proto.c" />

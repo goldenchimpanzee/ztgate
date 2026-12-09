@@ -15,6 +15,7 @@
 #include "invite.h"
 #include "preset.h"
 #include "secdir.h"
+#include "wfp.h"
 
 static HANDLE stop_event;
 
@@ -158,7 +159,7 @@ static int is_command(const char *word)
 static int selftest(void)
 {
 	return crypt_selftest() | update_selftest() | parse_selftest() | preset_selftest() | pick_selftest() | dpop_selftest() |
-		secdir_selftest();
+		secdir_selftest() | wfp_selftest();
 }
 
 static void print_hex(const char *label, const uint8_t *buf, size_t len)
