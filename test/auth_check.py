@@ -39,10 +39,11 @@ SERVER = os.path.join(ROOT, "server", "bin", "vpn_server")
 PORT = int(next((a for a in sys.argv[1:] if a.isdigit()), 19000))
 # ZTGATE_WORKERS=N 이면 시험 서버를 -w N 으로 띄운다 (워커 여럿에서도 같은 판정이 나오는가).
 WORKERS = ["-w", os.environ["ZTGATE_WORKERS"]] if os.environ.get("ZTGATE_WORKERS") else []
-VERSION = 11           # 보내는 헤더의 버전. 이전 클라이언트를 흉내 낼 때만 잠시 바꾼다 (rekey_tests, version_tests)
+VERSION = 12           # 보내는 헤더의 버전. 이전 클라이언트를 흉내 낼 때만 잠시 바꾼다 (rekey_tests, version_tests)
 VERSION_MIN = 9
 
-REQ_HANDSHAKE, RES_HANDSHAKE, DATA, KEEPALIVE, CHALLENGE, AUTH, DENY, ENROLL, LOGIN, DISCONNECT, VERSION_MSG, REKEY = range(1, 13)
+REQ_HANDSHAKE, RES_HANDSHAKE, DATA, KEEPALIVE, CHALLENGE, AUTH, DENY, ENROLL, LOGIN, DISCONNECT, VERSION_MSG, REKEY, \
+    ROTATE = range(1, 14)
 DISCONNECT_CLIENT_EXIT, DISCONNECT_SERVER_SHUTDOWN = 1, 2
 DENY_UNKNOWN_DEVICE, DENY_BAD_AUTH, DENY_TUN_IP, DENY_POSTURE = range(1, 5)
 STATE_UNKNOWN, STATE_OFF, STATE_ON = range(3)
@@ -295,6 +296,25 @@ def seal(msg_type, idx, plain, counter=None, key=None, as_idx=None):
     return head + gcm_seal(key or sess[0], nonce(counter), head, plain)
 
 
+# v12 의 KEEPALIVE 답이 설정 앞에 실어 온 서버 키 회전의 상태 (proto.h 의 rot_info): 세션 번호 ->
+# None (회전 중 아님) 또는 (다음 서버 공개키, recorded).
+ROT = {}
+
+
+def opened(pkt, version, msg_type, idx):
+    """세션 패킷을 풀고, v12 KEEPALIVE 면 앞의 rot 부분을 떼어 ROT 에 둔다. body 는 net_config 만 남는다."""
+    body = unseal(pkt)
+    if body is None or msg_type != KEEPALIVE or version < 12:
+        return body
+    if len(body) >= 1 and body[0] == 0:
+        ROT[idx] = None
+        return body[1:]
+    if len(body) >= 97 and body[0] == 1:
+        ROT[idx] = (body[1:65], body[65:97])
+        return body[97:]
+    return b"malformed rot"
+
+
 def unseal(pkt):
     """서버가 보낸 세션 패킷의 평문. 모르는 세션이거나 tag 가 맞지 않으면 None."""
     idx = struct.unpack("!I", pkt[4:8])[0]
@@ -330,7 +350,7 @@ class Client:
             return None
         version, msg_type, _, idx = struct.unpack("!BBHI", self.raw[:HDR_LEN])
         if idx != 0 and msg_type in (DATA, KEEPALIVE, DENY, ENROLL, LOGIN, DISCONNECT, REKEY):
-            return msg_type, idx, unseal(self.raw)
+            return msg_type, idx, opened(self.raw, version, msg_type, idx)
         return msg_type, idx, self.raw[HDR_LEN:]
 
     def drain(self):
@@ -442,11 +462,11 @@ def handshake_tests():
           (c.send(header(REQ_HANDSHAKE) + DEV_ID), c.recv())[1], "no response")
     c.send(struct.pack("!BBHI", 8, REQ_HANDSHAKE, 0, 0) + bytes(REQ_LEN))
     check("an old protocol version (v8): told the range", c.recv(), "VERSION")
-    expect("...as header v11 | min 9 | max 11, no bigger than the request",
+    expect("...as header v12 | min 9 | max 12, no bigger than the request",
            (c.raw[:2], c.raw[HDR_LEN:], len(c.raw) <= HDR_LEN + len(DEV_ID)),
            (bytes([VERSION, VERSION_MSG]), bytes([VERSION_MIN, VERSION]), True))
-    c.send(struct.pack("!BBHI", 12, REQ_HANDSHAKE, 0, 0) + bytes(REQ_LEN))
-    check("a newer protocol version (v12): told the range", c.recv(), "VERSION")
+    c.send(struct.pack("!BBHI", 13, REQ_HANDSHAKE, 0, 0) + bytes(REQ_LEN))
+    check("a newer protocol version (v13): told the range", c.recv(), "VERSION")
     c.send(struct.pack("!BBHI", 8, AUTH, 0, 0) + bytes(AUTH_LEN))
     check("another version's AUTH: not read, no answer", c.recv(), "no response")
     r = c.request()
@@ -839,14 +859,21 @@ def loader_tests():
 class Server:
     """vpn_server 한 개. 로그는 임시 파일로 받아 두고, 테스트가 그 안에서 서버의 판정을 읽는다."""
 
-    def __init__(self, *args, opts=()):
+    def __init__(self, *args, opts=(), key_path=None):
         self.log = tempfile.TemporaryFile()
         self.status_path = tempfile.mktemp(prefix="vpn_status.", suffix=".sock")
         self.audit_path = tempfile.mktemp(prefix="vpn_audit.", suffix=".log")
         self.enroll_path = tempfile.mktemp(prefix="vpn_enroll.", suffix=".conf")
-        self.key_path = tempfile.mktemp(prefix="vpn_server.", suffix=".key")
-        out = subprocess.run([SERVER, "genkey", self.key_path], capture_output=True, text=True, check=True)
-        self.server_pub = bytes.fromhex(out.stdout.strip())
+        # key_path 를 주면 그 키를 쓰고 stop 에서 지우지 않는다 (rotate_tests 가 서버를 다시 띄울 때).
+        self.keep_key = key_path is not None
+        if key_path is not None:
+            self.key_path = key_path
+            with open(key_path) as f:
+                self.server_pub = bytes.fromhex(f.read().split()[1])
+        else:
+            self.key_path = tempfile.mktemp(prefix="vpn_server.", suffix=".key")
+            out = subprocess.run([SERVER, "genkey", self.key_path], capture_output=True, text=True, check=True)
+            self.server_pub = bytes.fromhex(out.stdout.strip())
         global SERVER_PUB
         SERVER_PUB = self.server_pub
         # 시험은 한 주소(127.0.0.1)에서 핸드셰이크를 몰아 하므로 AUTH 속도 제한은 끈다 (rate_limit_tests 만 켠다).
@@ -895,7 +922,7 @@ class Server:
             os.unlink(self.enroll_path)
         if os.path.exists(self.audit_path):
             os.unlink(self.audit_path)
-        if os.path.exists(self.key_path):
+        if os.path.exists(self.key_path) and not self.keep_key:
             os.unlink(self.key_path)
 
 
@@ -1190,7 +1217,7 @@ class TcpClient(Client):
             return None
         version, msg_type, _, idx = struct.unpack("!BBHI", self.raw[:HDR_LEN])
         if idx != 0 and msg_type in (DATA, KEEPALIVE, DENY, ENROLL, LOGIN, DISCONNECT, REKEY):
-            return msg_type, idx, unseal(self.raw)
+            return msg_type, idx, opened(self.raw, version, msg_type, idx)
         return msg_type, idx, self.raw[HDR_LEN:]
 
     def drain(self):
@@ -2330,7 +2357,7 @@ def rekey_tests(path):
     try:
         rekey_v9_tests(path).stop()
     finally:
-        VERSION = 11
+        VERSION = 12
     return rekey_v10_tests(path)
 
 
@@ -2475,7 +2502,7 @@ def tunnel6_tests(path):
             session(c10)
             expect("ipv6: a v10 session gets no IPv6 part", c10.config, "10.0.0.3/24 mtu 1400 routes -")
         finally:
-            VERSION = 11
+            VERSION = 12
     finally:
         srv.stop()
 
@@ -2563,6 +2590,120 @@ def tunnel6_tests(path):
     return srv
 
 
+def rotate_tests():
+    """서버 키 회전 (docs/decisions/0013-server-key-rotation.md, v12). 관리 도구가 하는 일(다음 키를 만들고
+    SIGHUP, 끝낼 때 서버를 멈추고 키를 바꿔 띄우기)을 여기서 흉내 낸다."""
+    global VERSION
+    me = Ecdh()
+    rot_id = bytes([0xa1] * 16)
+    fd, dev_path = tempfile.mkstemp(prefix="devices.", suffix=".conf")
+    with os.fdopen(fd, "w") as f:
+        f.write(LINE1 + "\n" + "%s p256:%s 10.0.0.9\n" % (rot_id.hex(), me.pub.hex()))
+    key_path = tempfile.mktemp(prefix="vpn_server.", suffix=".key")
+    subprocess.run([SERVER, "genkey", key_path], capture_output=True, check=True)
+    next_path, rec_path = key_path + ".next", dev_path + ".next"
+    srv = Server(dev_path, key_path=key_path)
+
+    def static_key(mine, server_pub):
+        return hmac.new(mine.secret(server_pub), b"ztgate v8 static" + mine.pub + server_pub, hashlib.sha256).digest()
+
+    def connect(c, key):
+        r = c.request(dev_id=rot_id)
+        if not r or r[0] != CHALLENGE:
+            return describe(r)
+        r = c.auth(r[2], key=key, dev_id=rot_id)
+        return r[1] if r and r[0] == RES_HANDSHAKE and r[2] is not None else describe(r)
+
+    def short(got):
+        """rot_info 를 읽기 쉽게: None, 또는 (다음 공개키의 앞 8자, recorded 의 앞 8자)."""
+        return None if got is None else (got[0].hex()[:8], got[1].hex()[:8])
+
+    def rot(c, idx):
+        c.send(keepalive(idx))
+        r = c.recv()
+        return short(ROT.get(idx)) if r and r[0] == KEEPALIVE else describe(r)
+
+    def rotate(c, idx, pub):
+        c.send(seal(ROTATE, idx, pub))
+        r = c.recv()
+        return (short(ROT.get(idx)), describe(r)) if r and r[0] == KEEPALIVE else describe(r)
+
+    try:
+        c, shared = Client(), Client()
+        idx = connect(c, static_key(me, srv.server_pub))
+        sidx = session(shared)
+        expect("rotate: not rotating, the keepalive's rot part is off", rot(c, idx), None)
+
+        nxt = subprocess.run([SERVER, "genkey", next_path], capture_output=True, text=True, check=True)
+        next_pub = bytes.fromhex(nxt.stdout.strip())
+        nx = next_pub.hex()[:8]
+        srv.reload()
+        expect("rotate: after the next key appears, the server writes the record file's first line",
+               open(rec_path).read(), "next %s\n" % next_pub.hex())
+        expect("rotate: a public-key device is told the next key, nothing recorded yet",
+               rot(c, idx), (nx, "00000000"))
+        expect("rotate: a shared-key device is not", rot(shared, sidx), None)
+
+        expect("rotate: a point off the curve is not recorded (no answer)", rotate(c, idx, bytes([1] * 64)),
+               "no response")
+        me2 = Ecdh()
+        rec = hashlib.sha256(me2.pub).hexdigest()[:8]
+        expect("rotate: the device's new public key is recorded and answered at once",
+               rotate(c, idx, me2.pub), ((nx, rec), "KEEPALIVE"))
+        expect("rotate: the record file has the line",
+               open(rec_path).read().splitlines()[1:], ["%s %s" % (rot_id.hex(), me2.pub.hex())])
+        expect("rotate: the same key again is fine", rotate(c, idx, me2.pub)[1], "KEEPALIVE")
+        expect("rotate: a different key for the same device is refused", rotate(c, idx, Ecdh().pub), "no response")
+        expect("rotate: ...and stays the first one", rot(c, idx), (nx, rec))
+        expect("rotate: a shared-key device's ROTATE is ignored", rotate(shared, sidx, Ecdh().pub), "no response")
+        expect("rotate: audit has the record and the conflict",
+               [e["result"] for e in srv.events() if e["event"] == "rotate"], ["bad_key", "recorded", "recorded", "conflict"])
+
+        VERSION = 11
+        try:
+            c11 = Client()
+            i11 = connect(c11, static_key(me, srv.server_pub))
+            c11.send(keepalive(i11))
+            r = c11.recv()
+            expect("rotate: a v11 session gets no rot part", config(r[2]) if r and r[0] == KEEPALIVE else describe(r),
+                   "10.0.0.9/24 mtu 1400 routes -")
+            expect("rotate: ...and its ROTATE is dropped", rotate(c11, i11, Ecdh().pub), "no response")
+        finally:
+            VERSION = 12
+
+        # 같은 기기의 v11 세션이 앞의 세션을 밀어냈다. 다시 붙는다.
+        idx = connect(c, static_key(me, srv.server_pub))
+        srv.reload()
+        expect("rotate: the record survives a reload", rot(c, idx), (nx, rec))
+
+        # 끝내기: 서버를 멈추고 다음 키를 지금 키로 바꿔 띄운다. 기기 목록은 아직 예전 공개키다.
+        srv.stop()
+        os.replace(next_path, key_path)
+        srv = Server(dev_path, key_path=key_path)
+        expect("rotate: after the switch the server says it uses the recorded keys",
+               "rotation finished, 1 devices use their new keys" in srv.text(), True)
+        c = Client()
+        expect("rotate: the moved device connects with its next identity",
+               isinstance(connect(c, static_key(me2, next_pub)), int), True)
+        expect("rotate: ...and no longer with the old one", connect(c, static_key(me, next_pub)), "DENY(2)")
+        idx = connect(c, static_key(me2, next_pub))
+        expect("rotate: the rot part is off again", rot(c, idx), None)
+
+        # 기록 파일의 첫 줄이 어느 키와도 맞지 않으면 쓰지 않는다 (지난 회전의 것). 기기 목록의 공개키로 돌아간다.
+        with open(rec_path, "w") as f:
+            f.write("next %s\n%s %s\n" % (Ecdh().pub.hex(), rot_id.hex(), me2.pub.hex()))
+        srv.reload()
+        expect("rotate: a record file from an earlier rotation is not used",
+               ("from an earlier rotation" in srv.text(), isinstance(connect(c, static_key(me, next_pub)), int)),
+               (True, True))
+    finally:
+        srv.stop()
+        for p in (dev_path, key_path, next_path, rec_path):
+            if os.path.exists(p):
+                os.unlink(p)
+    return srv
+
+
 def version_tests(path):
     """이전 버전(v9, v10)의 클라이언트 (docs/decisions/0012, 0018). 서버는 세션을 연 버전으로 답하고,
     v9 / v10 세션의 터널 설정에는 IPv6 부분을 붙이지 않는다. v11 세션에는 붙인다 (지금은 비어 있다).
@@ -2574,7 +2715,7 @@ def version_tests(path):
     want = "10.0.0.3/24 mtu 1400 routes - dns corp.example@10.0.0.53"
     srv = Server(path, opts=["-d", dns_path])
     try:
-        for v in (9, 10, 11):
+        for v in (9, 10, 11, 12):
             VERSION = v
             try:
                 c = Client()
@@ -2586,7 +2727,7 @@ def version_tests(path):
                 expect("version v%d: so has the keepalive's" % v,
                        (c.raw[0], config(r[2])) if r and r[0] == KEEPALIVE else describe(r), (v, want))
             finally:
-                VERSION = 11
+                VERSION = 12
     finally:
         os.unlink(dns_path)
     srv.stop()
@@ -3152,6 +3293,7 @@ def main():
         logs.append(shutdown_tests(path).text())
         logs.append(rekey_tests(path).text())
         logs.append(version_tests(path).text())
+        logs.append(rotate_tests().text())
         logs.append(tunnel6_tests(path).text())
         logs.append(dns_tests(path).text())
         logs.append(tag_tests(path).text())

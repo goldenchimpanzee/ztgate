@@ -441,6 +441,38 @@ static void v6_sample(net_config_t *c)
 	c->dns6[0][0] = 0xfd; c->dns6[0][3] = 1; c->dns6[0][15] = 0x53;
 }
 
+int rot_encode(unsigned char *buf, size_t cap, const rot_info_t *r)
+{
+	if (cap < 1 || (r->active && cap < ROT_INFO_MAX_LEN)) {
+		return -1;
+	}
+	buf[0] = r->active ? 1 : 0;
+	if (!r->active) {
+		return 1;
+	}
+	memcpy(buf + 1, r->next_pub, ECDH_PUB_LEN);
+	memcpy(buf + 1 + ECDH_PUB_LEN, r->recorded, 32);
+	return ROT_INFO_MAX_LEN;
+}
+
+int rot_decode(const unsigned char *buf, size_t len, rot_info_t *r)
+{
+	memset(r, 0, sizeof(*r));
+	if (len < 1 || buf[0] > 1) {
+		return -1;
+	}
+	if (buf[0] == 0) {
+		return 1;
+	}
+	if (len < ROT_INFO_MAX_LEN) {
+		return -1;
+	}
+	r->active = 1;
+	memcpy(r->next_pub, buf + 1, ECDH_PUB_LEN);
+	memcpy(r->recorded, buf + 1 + ECDH_PUB_LEN, 32);
+	return ROT_INFO_MAX_LEN;
+}
+
 int net_config_selftest(void)
 {
 	unsigned char b[NET_CONFIG_MAX_LEN];
@@ -501,6 +533,23 @@ int net_config_selftest(void)
 	failed |= cst("cfg: 17 ipv6 routes", net_config_decode(b, (size_t)n, &c, 11) == -1);
 	d.n_routes6 = NET_MAX_ROUTES6 + 1;
 	failed |= cst("cfg: encode 17 ipv6 routes", net_config_encode(b, sizeof(b), &d, 11) == -1);
+
+	{
+		rot_info_t r, s;
+
+		memset(&r, 0, sizeof(r));
+		failed |= cst("rot: off is one byte", rot_encode(b, sizeof(b), &r) == 1 && b[0] == 0 &&
+				rot_decode(b, 5, &s) == 1 && !s.active);
+		r.active = 1;
+		memset(r.next_pub, 0x11, sizeof(r.next_pub));
+		memset(r.recorded, 0x22, sizeof(r.recorded));
+		failed |= cst("rot: on round trip", rot_encode(b, sizeof(b), &r) == ROT_INFO_MAX_LEN &&
+				rot_decode(b, ROT_INFO_MAX_LEN, &s) == ROT_INFO_MAX_LEN && memcmp(&r, &s, sizeof(r)) == 0);
+		failed |= cst("rot: short", rot_decode(b, ROT_INFO_MAX_LEN - 1, &s) == -1);
+		b[0] = 2;
+		failed |= cst("rot: unknown flag", rot_decode(b, ROT_INFO_MAX_LEN, &s) == -1);
+		failed |= cst("rot: no room", rot_encode(b, ROT_INFO_MAX_LEN - 1, &r) == -1);
+	}
 
 	return failed;
 }

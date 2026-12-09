@@ -14,7 +14,7 @@ extern "C" {
 #define PROTO_STATIC_ASSERT _Static_assert
 #endif
 
-#define PROTOCOL_VERSION 11 /* 서버와 클라이언트가 같은 값을 쓴다. 2: 기기 인증, 3: 세션 암호화, 4: 서버가 터널 설정을 내려 준다, 5: 사용자 로그인, 6: 이름을 ztgate 로 바꾸며 키 유도 / 거절 / 등록 코드의 라벨을 바꿈, 7: 터널 설정에 내부 DNS, 8: 등록이 기기 공개키를 올리고 서버 공개키를 받는다, 9: 핸드셰이크가 기기 ID 를 감싸 보낸다, 10: 세션을 끊지 않고 키를 바꾼다 (REKEY), 11: 터널 설정에 IPv6 부분 */
+#define PROTOCOL_VERSION 12 /* 서버와 클라이언트가 같은 값을 쓴다. 2: 기기 인증, 3: 세션 암호화, 4: 서버가 터널 설정을 내려 준다, 5: 사용자 로그인, 6: 이름을 ztgate 로 바꾸며 키 유도 / 거절 / 등록 코드의 라벨을 바꿈, 7: 터널 설정에 내부 DNS, 8: 등록이 기기 공개키를 올리고 서버 공개키를 받는다, 9: 핸드셰이크가 기기 ID 를 감싸 보낸다, 10: 세션을 끊지 않고 키를 바꾼다 (REKEY), 11: 터널 설정에 IPv6 부분, 12: 서버 키 회전 (ROTATE, KEEPALIVE 답의 rot) */
 
 /* 서버가 받는 가장 낮은 버전. 서버는 [PROTOCOL_VERSION_MIN, PROTOCOL_VERSION] 밖의 REQ 에 VERSION 으로
  * 그 범위를 알려 준다 (docs/decisions/0012-version-compat.md). 서버는 세션마다 그 세션을 연 버전을
@@ -26,6 +26,7 @@ extern "C" {
 #define PROTOCOL_VERSION_MIN 9
 #define PROTOCOL_VERSION_REKEY 10	/* REKEY 를 알아듣는 가장 낮은 버전 */
 #define PROTOCOL_VERSION_IPV6 11	/* net_config 에 IPv6 부분이 붙는 가장 낮은 버전 */
+#define PROTOCOL_VERSION_ROTATE 12	/* 서버 키 회전을 아는 가장 낮은 버전 (ADR 0013) */
 
 #define TUN_MTU		1400
 #define BUF_SIZE	2048
@@ -137,7 +138,8 @@ typedef enum MSG_TYPE {
 	MSG_TYPE_LOGIN,
 	MSG_TYPE_DISCONNECT,
 	MSG_TYPE_VERSION,
-	MSG_TYPE_REKEY
+	MSG_TYPE_REKEY,
+	MSG_TYPE_ROTATE
 } msg_type_t;
 
 #define VERSION_MSG_LEN		(sizeof(msg_header_t) + 2)
@@ -448,6 +450,29 @@ int net_config_decode(const unsigned char *buf, size_t len, net_config_t *c, int
 
 /* 내용이 같으면 1. 구조체의 빈 자리는 보지 않는다. */
 int net_config_equal(const net_config_t *a, const net_config_t *b);
+
+/* 서버 키 회전 (v12, docs/decisions/0013-server-key-rotation.md). v12 세션의 KEEPALIVE 답은
+ * net_config 앞에 이것을 싣는다:
+ *
+ *   rot(1) | [rot = 1 이면 next_pub(64) | recorded(32)]
+ *
+ * recorded 는 서버가 이 기기에 대해 기록한 새 공개키의 SHA-256, 없으면 0 이다. 기기는 다음 신원을
+ * 먼저 저장하고 ROTATE(new_pub(64), 세션 패킷)를 recorded 가 new_pub 의 해시와 같아질 때까지 답마다
+ * 보낸다. 답이 따로 없으니 잃거나 순서가 바뀌어도 수렴한다 (net_config 의 "늘 통째로" 와 같다). */
+#define ROT_INFO_MAX_LEN	(1 + ECDH_PUB_LEN + 32)
+#define ROTATE_PAYLOAD_LEN	ECDH_PUB_LEN
+
+typedef struct rot_info {
+	uint8_t active;
+	uint8_t next_pub[ECDH_PUB_LEN];
+	uint8_t recorded[32];
+} rot_info_t;
+
+/* 쓴 길이(1 이나 ROT_INFO_MAX_LEN), 자리가 모자라면 -1. */
+int rot_encode(unsigned char *buf, size_t cap, const rot_info_t *r);
+
+/* 읽은 길이. rot 가 0 / 1 이 아니거나 짧으면 -1. 뒤의 바이트는 net_config 다. */
+int rot_decode(const unsigned char *buf, size_t len, rot_info_t *r);
 
 /* encode / decode 의 자체 시험. 실패한 수를 돌려준다 (0 이면 통과). */
 int net_config_selftest(void);

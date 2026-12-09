@@ -59,6 +59,11 @@ typedef struct device {
 	 * 늦게 발급된 nonce 만 받는다 — 엿들은 AUTH 를 다시 보내도 세션이 또 열리지 않는다. nonce 자체는
 	 * 서버가 기억하지 않는다 (server.c 의 nonce_check). */
 	uint64_t nonce_used;
+
+	/* 서버 키 회전 중 이 기기가 올린 새 공개키 (rotate.h). 기기 목록을 다시 읽으면 rotate_apply 가
+	 * 다시 채운다. */
+	uint8_t rot_pub[VPN_PUB_LEN_WIRE];
+	uint8_t has_rot;
 } device_t;
 
 /* 기기 max 대를 담을 표를 잡고 비운다 (1..DEVICES_LIMIT). 이미 잡은 크기와 같으면 비우기만 한다.

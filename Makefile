@@ -134,7 +134,7 @@ $(LOADGEN_DIR)/bin/%.o: $(LOADGEN_DIR)/%.c
 # Parsers that read bytes from the network or from admin-edited files, linked into a
 # libFuzzer binary with ASan + UBSan. Needs clang. Run: $(FUZZ_BIN) test/fuzz/corpus
 FUZZ_BIN	= test/fuzz/bin/fuzz_parsers
-FUZZ_SRCS	= test/fuzz/fuzz_parsers.c $(addprefix $(SERVER_DIR)/src/,json.c policy.c device.c acl.c serverkey.c flow.c dns.c) $(LIB_SRCS)
+FUZZ_SRCS	= test/fuzz/fuzz_parsers.c $(addprefix $(SERVER_DIR)/src/,json.c policy.c device.c acl.c serverkey.c flow.c dns.c rotate.c) $(LIB_SRCS)
 
 fuzz: $(FUZZ_BIN)
 

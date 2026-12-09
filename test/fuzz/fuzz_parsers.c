@@ -111,6 +111,15 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 		break;
 	case 3:
 		net_config_decode(in, n, &c, PROTOCOL_VERSION_IPV6 - (data[0] / 7) % 2);
+		{
+			/* v12 의 KEEPALIVE 답: rot 부분을 떼고 남은 것이 설정이다. */
+			rot_info_t r;
+			int k = rot_decode(in, n, &r);
+
+			if (k > 0) {
+				net_config_decode(in + k, n - (size_t)k, &c, PROTOCOL_VERSION_ROTATE);
+			}
+		}
 		break;
 	case 5: {
 		/* 클라이언트가 보낸 터널 안 패킷. 결과를 다시 써 보아 읽은 범위 밖을 가리키지 않는지도 본다. */

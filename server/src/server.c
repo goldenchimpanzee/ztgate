@@ -29,6 +29,7 @@
 #include "idp.h"
 #include "dns.h"
 #include "serverkey.h"
+#include "rotate.h"
 #include "flow.h"
 #include "tcp.h"
 #include "tun6.h"
@@ -1229,15 +1230,25 @@ static void handle_auth(int32_t sock, const uint8_t *packet, int32_t n,
  * 정책에 대 보이는 주기와 같다. */
 static void send_keepalive(int32_t sock, peer_t *peer, const device_t *dev)
 {
-	uint8_t packet[PKT_OVERHEAD + NET_CONFIG_MAX_LEN];
+	uint8_t packet[PKT_OVERHEAD + ROT_INFO_MAX_LEN + NET_CONFIG_MAX_LEN];
 	net_config_t cfg;
-	int n;
+	rot_info_t rot;
+	int n, off = 0;
 
+	/* v12 는 설정 앞에 서버 키 회전의 상태를 싣는다 (ADR 0013). */
+	if (peer->version >= PROTOCOL_VERSION_ROTATE) {
+		rotate_info(dev, &rot);
+		off = rot_encode(packet + PKT_HDR_LEN, sizeof(packet) - PKT_OVERHEAD, &rot);
+		if (off < 0) {
+			return;
+		}
+	}
 	net_config_for(dev, &cfg, peer->version);
-	n = net_config_encode(packet + PKT_HDR_LEN, sizeof(packet) - PKT_OVERHEAD, &cfg, peer->version);
+	n = net_config_encode(packet + PKT_HDR_LEN + off, sizeof(packet) - PKT_OVERHEAD - (size_t)off, &cfg, peer->version);
 	if (n < 0) {
 		return;
 	}
+	n += off;
 
 	n = peer_seal(peer, MSG_TYPE_KEEPALIVE, packet, sizeof(packet), (size_t)n);
 	if (n < 0) {
@@ -1432,6 +1443,41 @@ static void handle_enroll(int32_t sock, peer_t *peer, const uint8_t *body, int32
  * 답에는 결과와 토큰의 만료 시각과 서버가 읽은 사용자 이름을 싣는다. 클라이언트는
  * 그것을 보고 언제 새 토큰이 필요한지, IdP 의 어느 클레임이 이름으로 쓰였는지 안다. */
 #define LOGIN_PER_SEC 50
+
+/* ROTATE (C -> S, v12): new_pub(64). 서버 키 회전 중 기기가 다음 신원의 공개키를 올렸다 (rotate.h).
+ * 기록했으면 바로 keepalive 로 답해 기기가 recorded 를 보게 한다. 이미 다른 공개키를 기록한 기기는
+ * 옮기지 않고 크게 남긴다 — 지금 서버 키를 가진 쪽이 그 기기인 척 다음 신원을 올리는 길이다. */
+static void handle_rotate(int32_t sock, peer_t *peer, const uint8_t *body, int32_t n)
+{
+	static const char *const names[] = { "io_error", "conflict", "bad_key", "recorded" };
+	char ids[DEVICE_ID_STRLEN];
+	device_t *dev;
+	int r;
+
+	if (peer->version < PROTOCOL_VERSION_ROTATE || n != ROTATE_PAYLOAD_LEN) {
+		LOG_LIMITED(LOG_DROP, "[drop] rotate: version %u, %d bytes\n", peer->version, n);
+		return;
+	}
+	dev = device_find(peer->device_id);
+	if (dev == NULL) {
+		return;
+	}
+	r = rotate_record(dev, body);
+	if (r == ROTATE_IDLE) {
+		return;
+	}
+	device_id_str(peer->device_id, ids);
+	if (r == ROTATE_RECORDED) {
+		printf("[rotate] device %s moved to the next server key\n", ids);
+	}
+	else {
+		printf("[rotate] device %s: %s\n", ids, names[r + 3]);
+	}
+	audit_rotate(peer, names[r + 3]);
+	if (r == ROTATE_RECORDED) {
+		send_keepalive(sock, peer, dev);
+	}
+}
 
 static void handle_login(int32_t sock, peer_t *peer, const uint8_t *body, int32_t n,
 		const net_ep_t *src, socklen_t srclen)
@@ -1868,6 +1914,11 @@ static void udp_control(int32_t sock, uint8_t *packet, int n, const msg_header_t
 			return;
 		case MSG_TYPE_LOGIN:
 			handle_login(sock, peer, ip, n, src, srclen);
+			return;
+		case MSG_TYPE_ROTATE:
+			if (!prev) {
+				handle_rotate(sock, peer, ip, n);
+			}
 			return;
 		case MSG_TYPE_DISCONNECT:
 			printf("[peer] %s closed its session idx=%08x\n",
@@ -2339,6 +2390,12 @@ int main(int argc, char *argv[])
 		return 1;
 	}
 
+	/* 서버 키 회전의 다음 키와 기록 (rotate.h). 기기 목록보다 먼저 읽어, 목록을 읽을 때 기록이 붙게 한다.
+	 * 틀린 기록 파일로 서버가 뜨지 못하게 하지는 않는다 — 회전만 꺼진다. */
+	if (rotate_load(key_path, argv[2]) < 0) {
+		fprintf(stderr, "rotate: server key rotation is off until the files are fixed\n");
+	}
+
 	/* 기기 목록은 ACL 과 달리 생략할 수 없다. 없으면 누구도 받아 줄 수 없고,
 	 * "목록이 없으면 모두 허용"으로 두면 설정 실수가 곧 무인증 서버가 된다. */
 	nd = device_load(argv[2]);
@@ -2612,6 +2669,9 @@ int main(int argc, char *argv[])
 				}
 			}
 
+			if (rotate_load(key_path, argv[2]) < 0) {
+				printf("rotate: reload failed, server key rotation is off\n");
+			}
 			nd = device_load(argv[2]);
 			if (nd < 0) {
 				printf("device: reload failed, keeping the previous list\n");

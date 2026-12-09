@@ -72,4 +72,7 @@ void audit_login(const peer_t *peer, int status);
 /* 로그인했던 사용자를 세션에서 뗐다. reason: "expired" */
 void audit_logout(const peer_t *peer, const char *reason);
 
+/* 서버 키 회전 중 기기가 새 공개키를 올렸다 (rotate.h). result: "recorded", "conflict", "bad_key", "io_error" */
+void audit_rotate(const peer_t *peer, const char *result);
+
 #endif

@@ -8,6 +8,7 @@
 #include "device.h"
 #include "secure.h"
 #include "serverkey.h"
+#include "rotate.h"
 
 /* device_init 이 잡는다. 아래의 staged, 색인, connectors 도 같은 수(cap)만큼이다. */
 static int cap;
@@ -505,6 +506,9 @@ int device_load(const char *path)
 			connectors[nconnectors++] = i;
 		}
 	}
+
+	/* 서버 키 회전의 기록을 새 목록에 다시 붙인다 (끝낸 뒤 합치기 전이면 공개키를 덮는다). */
+	rotate_apply();
 
 	return ndevices;
 

@@ -237,8 +237,13 @@ static int handshake(client_t *c)
 static void netcfg_refresh(client_t *c, const uint8_t *body, int len)
 {
 	net_config_t cfg;
+	rot_info_t rot;
+	int skip;
 
-	if (net_config_decode(body, (size_t)len, &cfg, PROTOCOL_VERSION) < 0 || !netcfg_usable(&cfg)) {
+	/* v12: 설정 앞에 서버 키 회전의 상태가 온다 (proto.h 의 rot_info). */
+	skip = rot_decode(body, (size_t)len, &rot);
+	if (skip < 0 || net_config_decode(body + skip, (size_t)(len - skip), &cfg, PROTOCOL_VERSION) < 0 ||
+			!netcfg_usable(&cfg)) {
 		printf("[cfg] unusable tunnel configuration in keepalive, kept the current one\n");
 		return;
 	}

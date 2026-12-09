@@ -9,6 +9,8 @@
 
 static crypt_ecdh_t *key;
 static uint8_t key_pub[VPN_PUB_LEN];
+static crypt_ecdh_t *next;
+static uint8_t next_pub[VPN_PUB_LEN];
 
 static void hex(const uint8_t *in, size_t len, char *out)
 {
@@ -83,7 +85,8 @@ out:
 	return ret;
 }
 
-int serverkey_load(const char *path)
+/* 파일 하나에서 키 쌍을 읽어 *out 과 out_pub 에 둔다. 실패하면 둘 다 그대로다. */
+static int load_pair(const char *path, crypt_ecdh_t **out, uint8_t out_pub[VPN_PUB_LEN])
 {
 	char line[VPN_PRIV_LEN * 2 + 1 + VPN_PUB_LEN * 2 + 8];
 	char s_priv[VPN_PRIV_LEN * 2 + 2], s_pub[VPN_PUB_LEN * 2 + 2];
@@ -135,10 +138,10 @@ int serverkey_load(const char *path)
 		}
 	}
 
-	crypt_ecdh_free(key);
-	key = e;
+	crypt_ecdh_free(*out);
+	*out = e;
 	e = NULL;
-	memcpy(key_pub, pub, sizeof(pub));
+	memcpy(out_pub, pub, sizeof(pub));
 	ret = 0;
 
 out:
@@ -149,6 +152,31 @@ out:
 	crypt_wipe(s_priv, sizeof(s_priv));
 	fclose(fp);
 	return ret;
+}
+
+int serverkey_load(const char *path)
+{
+	return load_pair(path, &key, key_pub);
+}
+
+int serverkey_next_load(const char *path)
+{
+	crypt_ecdh_free(next);
+	next = NULL;
+	if (access(path, F_OK) < 0 && errno == ENOENT) {
+		return 0;
+	}
+	return load_pair(path, &next, next_pub) == 0 ? 1 : -1;
+}
+
+crypt_ecdh_t *serverkey_next(void)
+{
+	return next;
+}
+
+const uint8_t *serverkey_next_pub(void)
+{
+	return next != NULL ? next_pub : NULL;
 }
 
 crypt_ecdh_t *serverkey(void)

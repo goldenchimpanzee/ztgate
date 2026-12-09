@@ -330,6 +330,18 @@ void audit_login(const peer_t *peer, int status)
 	end();
 }
 
+void audit_rotate(const peer_t *peer, const char *result)
+{
+	if (out == NULL) {
+		return;
+	}
+
+	begin("rotate");
+	session_fields(peer);
+	field("\"result\":\"%s\"", result);
+	end();
+}
+
 void audit_logout(const peer_t *peer, const char *reason)
 {
 	if (out == NULL) {
