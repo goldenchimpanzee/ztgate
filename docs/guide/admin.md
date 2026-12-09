@@ -28,6 +28,21 @@ sha256sum -c SHA256SUMS --ignore-missing
 
 `ztgate.msi` 에는 아직 코드 서명이 없습니다. 브라우저로 받은 MSI 를 실행하면 Windows SmartScreen 이 게시자를 알 수 없다고 경고할 수 있습니다. 실행하기 전에 위처럼 sha256 을 확인합니다.
 
+Linux 장비는 파일을 받는 대신 서명한 패키지 저장소를 더해도 됩니다. 그러면 새 버전도 `apt upgrade` 나 `dnf upgrade` 로 받습니다.
+
+```bash
+# Ubuntu
+sudo install -d /etc/apt/keyrings
+sudo curl -fsSo /etc/apt/keyrings/ztgate.gpg https://goldenchimpanzee.github.io/ztgate/ztgate.gpg
+sudo curl -fsSo /etc/apt/sources.list.d/ztgate.sources https://goldenchimpanzee.github.io/ztgate/ztgate.sources
+sudo apt update
+
+# Rocky Linux, RHEL
+sudo curl -fsSo /etc/yum.repos.d/ztgate.repo https://goldenchimpanzee.github.io/ztgate/ztgate.repo
+```
+
+그 뒤의 설치 명령은 `sudo apt install ztgate-server`, `sudo dnf install ztgate-server` 입니다 (커넥터 장비는 `ztgate-connector`). dnf 는 처음 설치할 때 저장소 공개키의 지문을 보여 주고 받아들일지 묻습니다. 그 지문이 릴리스 노트에 적힌 지문과 같은지 확인한 뒤 받아들입니다. 저장소가 아직 열리지 않은 버전이면 위 주소가 없으니 파일로 설치합니다.
+
 설치 파일을 소스에서 직접 만들려면, 서버 패키지와 커넥터 패키지는 Linux 에서 아래 명령으로 만듭니다. 만든 파일은 `packaging/out/` 에 생깁니다.
 
 ```bash
