@@ -590,6 +590,9 @@ static void dns_apply(netcfg_t *n, const net_config_t *want)
 		return;
 	}
 
+	/* "." (NET_DOMAIN_ALL, 전체 터널) 은 "~." 가 되어 모든 이름을 이 링크로 묻는다. resolved 는 기본 경로를
+	 * 가진 다른 링크에도 함께 물을 수 있다. 그 질의도 기본 경로가 터널이라 터널로 나가지만, 같은 랜의
+	 * DNS 서버라면 터널 밖이다. */
 	k = 0;
 	argv[k++] = "resolvectl";
 	argv[k++] = "domain";

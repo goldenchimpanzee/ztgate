@@ -1679,6 +1679,77 @@ def dns_tests(path):
     return srv
 
 
+def dns_all_tests(path):
+    """dns.conf 의 fulltunnel all (v12): 기본 경로를 받는 v12 세션에는 도메인 대신 "." 을 내려 준다.
+    v11 세션과 기본 경로가 없는 세션은 전처럼 분할 DNS 다."""
+    global VERSION
+    fd, dns_path = tempfile.mkstemp(prefix="dns.", suffix=".conf")
+    fa, acl_path = tempfile.mkstemp(prefix="acl.", suffix=".conf")
+    os.close(fa)
+
+    def write(path_, text):
+        with open(path_, "w") as f:
+            f.write(text)
+
+    os.close(fd)
+    write(dns_path, "server 10.0.0.53\ndomain corp.example\nfulltunnel all\n")
+    write(acl_path, "any any any any allow fulltunnel\n")
+    split = "dns corp.example@10.0.0.53"
+    srv = Server(path, acl_path, opts=["-d", dns_path])
+    try:
+        c = Client()
+        idx = session(c)
+        expect("dns all: a full-tunnel v12 session asks every name inside", c.config,
+               "10.0.0.3/24 mtu 1400 routes 0.0.0.0/0 dns .@10.0.0.53")
+        expect("dns all: ...and the server says so", "fulltunnel all" in srv.text(), True)
+        VERSION = 11
+        try:
+            c11 = Client()
+            session(c11)
+            expect("dns all: a v11 session keeps the split names", c11.config, "10.0.0.3/24 mtu 1400 routes 0.0.0.0/0 " + split)
+        finally:
+            VERSION = 12
+        idx = session(c)    # 같은 기기의 v11 세션이 자리를 가져갔다
+
+        def refreshed():
+            c.send(keepalive(idx))
+            r = c.recv()
+            return config(r[2]) if r and r[0] == KEEPALIVE else describe(r)
+
+        write(dns_path, "server 10.0.0.53\ndomain corp.example\nfulltunnel split\n")
+        srv.reload()
+        expect("dns all: fulltunnel split goes back to the names", refreshed(), "10.0.0.3/24 mtu 1400 routes 0.0.0.0/0 " + split)
+
+        write(dns_path, "server 10.0.0.53\nfulltunnel all\n")
+        srv.reload()
+        expect("dns all: no domain line is needed", refreshed(), "10.0.0.3/24 mtu 1400 routes 0.0.0.0/0 dns .@10.0.0.53")
+
+        before = len(srv.text())
+        for bad in ("server 10.0.0.53\nfulltunnel yes\n", "fulltunnel all\n", "server 10.0.0.53\ndomain .\n"):
+            write(dns_path, bad)
+            srv.reload()
+        expect("dns all: a bad value, no server, a '.' domain are refused",
+               (srv.text()[before:].count("dns: reload failed"), refreshed()),
+               (3, "10.0.0.3/24 mtu 1400 routes 0.0.0.0/0 dns .@10.0.0.53"))
+    finally:
+        srv.stop()
+
+    # 기본 경로가 없는 기기는 fulltunnel all 이어도 분할 DNS 다.
+    write(dns_path, "server 10.0.0.53\ndomain corp.example\nfulltunnel all\n")
+    write(acl_path, "10.0.0.0/24 10.20.0.0/16 tcp 22 allow\n")
+    srv = Server(path, acl_path, opts=["-d", dns_path])
+    try:
+        c = Client()
+        session(c)
+        expect("dns all: a session without a default route keeps the split names", c.config,
+               "10.0.0.3/24 mtu 1400 routes 10.20.0.0/16 " + split)
+    finally:
+        srv.stop()
+        os.unlink(dns_path)
+        os.unlink(acl_path)
+    return srv
+
+
 def status_tests(srv):
     """상태 소켓이 서버의 피어 테이블과 판정 횟수를 그대로 보여 주는지. ACL 을 켠 서버로 돌린다."""
     c = Client()
@@ -3296,6 +3367,7 @@ def main():
         logs.append(rotate_tests().text())
         logs.append(tunnel6_tests(path).text())
         logs.append(dns_tests(path).text())
+        logs.append(dns_all_tests(path).text())
         logs.append(tag_tests(path).text())
         logs.append(flow_tests(path).text())
         logs.append(flow6_tests(path).text())

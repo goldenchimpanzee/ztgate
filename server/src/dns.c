@@ -8,10 +8,12 @@
 
 /* 쓰는 것. 다시 읽다 실패하면 그대로 남는다. */
 static net_config_t live;
+static int live_all;	/* fulltunnel all */
 
 int dns_load(const char *path)
 {
 	net_config_t staged;
+	int staged_all = 0;
 	char line[256], word[32], value[160];
 	struct in_addr addr;
 	struct in6_addr addr6;
@@ -42,7 +44,7 @@ int dns_load(const char *path)
 			continue;
 		}
 		if (sscanf(line, "%31s %159s", word, value) != 2) {
-			fprintf(stderr, "dns: line %d: expected 'server <ip>' or 'domain <name>'\n", lineno);
+			fprintf(stderr, "dns: line %d: expected 'server <ip>', 'domain <name>' or 'fulltunnel all|split'\n", lineno);
 			goto fail;
 		}
 
@@ -89,6 +91,18 @@ int dns_load(const char *path)
 			}
 			strcpy(staged.domains[staged.n_domains++], value);
 		}
+		else if (strcmp(word, "fulltunnel") == 0) {
+			if (strcmp(value, "all") == 0) {
+				staged_all = 1;
+			}
+			else if (strcmp(value, "split") == 0) {
+				staged_all = 0;
+			}
+			else {
+				fprintf(stderr, "dns: line %d: fulltunnel takes 'all' or 'split'\n", lineno);
+				goto fail;
+			}
+		}
 		else {
 			fprintf(stderr, "dns: line %d: unknown word '%s'\n", lineno, word);
 			goto fail;
@@ -96,12 +110,16 @@ int dns_load(const char *path)
 	}
 	fclose(fp);
 
-	if (staged.n_domains > 0 && staged.n_dns == 0 && staged.n_dns6 == 0) {
+	if ((staged.n_domains > 0 || staged_all) && staged.n_dns == 0 && staged.n_dns6 == 0) {
 		fprintf(stderr, "dns: domains without a server\n");
 		return -1;
 	}
 
 	live = staged;
+	live_all = staged_all;
+	if (live_all) {
+		printf("dns: devices with a default route send every name to the internal servers (fulltunnel all)\n");
+	}
 	return live.n_domains;
 
 fail:
@@ -109,8 +127,27 @@ fail:
 	return -1;
 }
 
-void dns_fill(net_config_t *cfg, int with_v6)
+/* 기본 경로(0.0.0.0/0 이나 ::/0)를 받는가: ACL 의 fulltunnel. */
+static int full_tunnel(const net_config_t *cfg)
 {
+	int i;
+
+	for (i = 0; i < cfg->n_routes; i++) {
+		if (cfg->routes[i].prefix_len == 0) {
+			return 1;
+		}
+	}
+	for (i = 0; i < cfg->n_routes6; i++) {
+		if (cfg->routes6[i].prefix_len == 0) {
+			return 1;
+		}
+	}
+	return 0;
+}
+
+void dns_fill(net_config_t *cfg, int with_v6, int version)
+{
+	const int all = live_all && version >= PROTOCOL_VERSION_DNS_ALL && full_tunnel(cfg);
 	int i;
 
 	cfg->n_dns = 0;
@@ -118,7 +155,7 @@ void dns_fill(net_config_t *cfg, int with_v6)
 	cfg->n_domains = 0;
 
 	/* 물을 이름이 없거나 이 세션이 쓸 수 있는 서버가 없으면 내려 주지 않는다 (dns.h). */
-	if (live.n_domains == 0 || (live.n_dns == 0 && (!with_v6 || live.n_dns6 == 0))) {
+	if ((live.n_domains == 0 && !all) || (live.n_dns == 0 && (!with_v6 || live.n_dns6 == 0))) {
 		return;
 	}
 
@@ -127,6 +164,11 @@ void dns_fill(net_config_t *cfg, int with_v6)
 	if (with_v6) {
 		cfg->n_dns6 = live.n_dns6;
 		memcpy(cfg->dns6, live.dns6, sizeof(cfg->dns6));
+	}
+	if (all) {
+		cfg->n_domains = 1;
+		strcpy(cfg->domains[0], NET_DOMAIN_ALL);
+		return;
 	}
 	cfg->n_domains = live.n_domains;
 	for (i = 0; i < live.n_domains; i++) {

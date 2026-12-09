@@ -27,6 +27,7 @@ extern "C" {
 #define PROTOCOL_VERSION_REKEY 10	/* REKEY 를 알아듣는 가장 낮은 버전 */
 #define PROTOCOL_VERSION_IPV6 11	/* net_config 에 IPv6 부분이 붙는 가장 낮은 버전 */
 #define PROTOCOL_VERSION_ROTATE 12	/* 서버 키 회전을 아는 가장 낮은 버전 (ADR 0013) */
+#define PROTOCOL_VERSION_DNS_ALL 12	/* 도메인 "." (모든 이름) 을 아는 가장 낮은 버전 (NET_DOMAIN_ALL) */
 
 #define TUN_MTU		1400
 #define BUF_SIZE	2048
@@ -390,6 +391,13 @@ int posture_decode(const unsigned char *buf, size_t len, struct posture_report *
 #define NET_MAX_DNS	2
 #define NET_MAX_DOMAINS	4
 #define NET_DOMAIN_MAX	100	/* 이름 하나의 글자 수 (NUL 빼고) */
+
+/* v12: 도메인이 "." 하나뿐이면 모든 이름을 dns 로 묻는다. 위의 분할 DNS 가 맞지 않는 경우가 하나 있다:
+ * 기본 경로를 받은 기기(ACL 의 fulltunnel)는 트래픽을 모두 회사로 보내는데 이름은 PC 가 원래 쓰는
+ * DNS 에 묻는다. 그 질의가 회사의 필터를 거치지 않고, 같은 이름이 회사 안과 밖에서 다르게 풀린다.
+ * 서버는 dns.conf 의 `fulltunnel all` 이 있을 때 기본 경로를 받는 v12 세션에만 이것을 내려 준다.
+ * Windows 는 NRPT 의 "." 규칙, Linux 는 resolved 의 "~." 로 건다. "." 은 다른 이름과 함께 오지 않는다. */
+#define NET_DOMAIN_ALL	"."
 
 /* v11 은 위의 끝에 IPv6 부분을 붙인다 (docs/decisions/0018-ipv6-in-tunnel.md):
  *

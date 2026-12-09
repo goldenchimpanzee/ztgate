@@ -209,7 +209,7 @@ static int net_config_for(const device_t *dev, net_config_t *cfg, int version)
 
 	/* 내부 DNS 도 같다. 커넥터는 그 내부망 안에 있어 자기 DNS 를 이미 쓴다. */
 	if (dev->n_connector == 0) {
-		dns_fill(cfg, cfg->prefix6_len != 0);
+		dns_fill(cfg, cfg->prefix6_len != 0, version);
 	}
 
 	return dropped;

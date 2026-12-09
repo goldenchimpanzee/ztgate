@@ -182,6 +182,15 @@ static int v6_ok(const net_config_t *c)
 	return 1;
 }
 
+/* i 번째 도메인을 받을 수 있는가. "." (NET_DOMAIN_ALL) 은 v12 부터, 혼자일 때만. */
+static int domain_ok(const net_config_t *c, int i, int version)
+{
+	if (strcmp(c->domains[i], NET_DOMAIN_ALL) == 0) {
+		return version >= PROTOCOL_VERSION_DNS_ALL && c->n_domains == 1;
+	}
+	return net_domain_ok(c->domains[i]);
+}
+
 static int has_v6(const net_config_t *c)
 {
 	return c->prefix6_len != 0 || !zero16(c->tun_ip6) || c->n_routes6 != 0 || c->n_dns6 != 0;
@@ -207,7 +216,7 @@ int net_config_encode(unsigned char *buf, size_t cap, const net_config_t *c, int
 		return -1;
 	}
 	for (i = 0; i < c->n_domains; i++) {
-		if (!net_domain_ok(c->domains[i])) {
+		if (!domain_ok(c, i, version)) {
 			return -1;
 		}
 		len += 1 + strlen(c->domains[i]);
@@ -321,7 +330,7 @@ int net_config_decode(const unsigned char *buf, size_t len, net_config_t *c, int
 		}
 		memcpy(c->domains[i], p + 1, p[0]);
 		c->domains[i][p[0]] = '\0';
-		if (!net_domain_ok(c->domains[i])) {
+		if (!domain_ok(c, i, version)) {
 			return -1;
 		}
 		p += 1 + p[0];
@@ -550,6 +559,28 @@ int net_config_selftest(void)
 		failed |= cst("rot: unknown flag", rot_decode(b, ROT_INFO_MAX_LEN, &s) == -1);
 		failed |= cst("rot: no room", rot_encode(b, ROT_INFO_MAX_LEN - 1, &r) == -1);
 	}
+
+	/* 모든 이름 ("."): v12 부터, 혼자일 때만. */
+	memset(&c, 0, sizeof(c));
+	c.tun_ip = htonl(0x0a000003);
+	c.prefix_len = 24;
+	c.mtu = 1400;
+	c.n_dns = 1;
+	c.dns[0] = htonl(0x0a000035);
+	c.n_domains = 1;
+	strcpy(c.domains[0], NET_DOMAIN_ALL);
+	n = net_config_encode(b, sizeof(b), &c, 12);
+	failed |= cst("cfg: all names, v12 round trip", n > 0 && net_config_decode(b, (size_t)n, &d, 12) == 0 &&
+			net_config_equal(&c, &d));
+	failed |= cst("cfg: all names to a v11 session", net_config_encode(b, sizeof(b), &c, 11) == -1);
+	n = net_config_encode(b, sizeof(b), &c, 12);
+	failed |= cst("cfg: all names read as v11", net_config_decode(b, (size_t)n, &d, 11) == -1);
+	c.n_domains = 2;
+	strcpy(c.domains[1], "corp.example");
+	failed |= cst("cfg: all names with another", net_config_encode(b, sizeof(b), &c, 12) == -1);
+	strcpy(c.domains[0], "corp.example");
+	strcpy(c.domains[1], NET_DOMAIN_ALL);
+	failed |= cst("cfg: all names second", net_config_encode(b, sizeof(b), &c, 12) == -1);
 
 	return failed;
 }

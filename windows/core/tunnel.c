@@ -874,7 +874,10 @@ static void nrpt_apply(tunnel_t *t, const net_config_t *c)
 	}
 
 	for (i = 0; i < c->n_domains; i++) {
-		off += (size_t)swprintf(names + off, sizeof(names) / sizeof(names[0]) - off, L".%hs", c->domains[i]) + 1;
+		/* "." (NET_DOMAIN_ALL, 전체 터널) 은 NRPT 에서도 "모든 이름" 이다. */
+		if (strcmp(c->domains[i], NET_DOMAIN_ALL) != 0) {
+			off += (size_t)swprintf(names + off, sizeof(names) / sizeof(names[0]) - off, L".%hs", c->domains[i]) + 1;
+		}
 		off += (size_t)swprintf(names + off, sizeof(names) / sizeof(names[0]) - off, L"%hs", c->domains[i]) + 1;
 	}
 	names[off++] = L'\0';
