@@ -1615,6 +1615,37 @@ def dns_tests(path):
             f.write("server 10.0.0.53\n")
         srv.reload()
         expect("dns: a server without domains is not pushed", refreshed(), "10.0.0.3/24 mtu 1400 routes -")
+
+        # IPv6 서버. 이 서버는 -6 이 없어 IPv6 서버는 내려 주지 않고, 쓸 서버가 없으면 이름도 내려 주지 않는다.
+        with open(dns_path, "w") as f:
+            f.write("server 10.0.0.53\nserver fd00:53::1\ndomain corp.example\n")
+        srv.reload()
+        expect("dns: an IPv6 server is not pushed to a session without tunnel IPv6", refreshed(),
+               "10.0.0.3/24 mtu 1400 routes - dns corp.example@10.0.0.53")
+        with open(dns_path, "w") as f:
+            f.write("server fd00:53::1\ndomain corp.example\n")
+        srv.reload()
+        expect("dns: ...and with only IPv6 servers, the names are not pushed either", refreshed(),
+               "10.0.0.3/24 mtu 1400 routes -")
+        before = len(srv.text())
+        for bad in ("server ::\ndomain a\n", "server fe80::53\ndomain a\n",
+                    "server fd00::1\nserver fd00::2\nserver fd00::3\ndomain a\n"):
+            with open(dns_path, "w") as f:
+                f.write(bad)
+            srv.reload()
+        expect("dns: ::, link-local and a third IPv6 server are refused",
+               srv.text()[before:].count("dns: reload failed"), 3)
+    finally:
+        srv.stop()
+
+    with open(dns_path, "w") as f:
+        f.write("server 10.0.0.53\nserver fd00:53::1\ndomain corp.example\n")
+    srv = Server(path, opts=["-d", dns_path, "-6", TUN6 + "/64"])
+    c = Client()
+    try:
+        session(c)
+        expect("dns: with tunnel IPv6, the IPv6 server rides in the IPv6 part", c.config,
+               "10.0.0.3/24 mtu 1400 routes - dns corp.example@10.0.0.53 ipv6 %sa00:3/64 routes - dns fd00:53::1" % TUN6)
     finally:
         srv.stop()
         os.unlink(dns_path)

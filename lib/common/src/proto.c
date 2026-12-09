@@ -396,11 +396,16 @@ int net_dns_equal(const net_config_t *a, const net_config_t *b)
 {
 	int i;
 
-	if (a->n_dns != b->n_dns || a->n_domains != b->n_domains) {
+	if (a->n_dns != b->n_dns || a->n_domains != b->n_domains || a->n_dns6 != b->n_dns6) {
 		return 0;
 	}
 	for (i = 0; i < a->n_dns; i++) {
 		if (a->dns[i] != b->dns[i]) {
+			return 0;
+		}
+	}
+	for (i = 0; i < a->n_dns6; i++) {
+		if (memcmp(a->dns6[i], b->dns6[i], 16) != 0) {
 			return 0;
 		}
 	}
