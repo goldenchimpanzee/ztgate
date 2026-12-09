@@ -76,6 +76,9 @@ jobs:
       - name: First-time setup (test/setup_check.py)
         run: python3 test/setup_check.py
 
+      - name: Usability trial server reset (test/trial_reset_check.py)
+        run: python3 test/trial_reset_check.py
+
       - name: Backup and restore (test/backup_check.sh)
         run: test/backup_check.sh
 
