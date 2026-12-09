@@ -2,12 +2,14 @@
 #include <windows.h>
 #include <initguid.h>
 #include <fwpmu.h>
+#include <iphlpapi.h>
 #include <stdio.h>
 #include <string.h>
 
 #include "wfp.h"
 
 #pragma comment(lib, "fwpuclnt.lib")
+#pragma comment(lib, "iphlpapi.lib")
 
 /* 우리 필터를 모아 두는 하위 계층. 다른 제품의 필터와 섞이지 않고, 무게(weight)는 이 안에서만 견준다. */
 static const GUID ZTGATE_SUBLAYER =
@@ -158,8 +160,10 @@ static DWORD permit_v6_prefix(const UINT8 addr[16], UINT8 prefix_len)
 	return add_filter6(&cond, FWP_ACTION_PERMIT, 15, L"ztgate: ipv6 kept during the full tunnel");
 }
 
-int wfp_block_ipv6(const IN6_ADDR *allow, int n_allow)
+int wfp_block_ipv6(const IN6_ADDR *allow, int n_allow, const NET_LUID *tun)
 {
+	FWPM_FILTER_CONDITION0 via;
+	UINT64 tun_luid = tun != NULL ? tun->Value : 0;
 	static const UINT8 link_local[16] = { 0xfe, 0x80 };
 	static const UINT8 multicast[16] = { 0xff };
 	FWPM_SESSION0 session;
@@ -206,6 +210,15 @@ int wfp_block_ipv6(const IN6_ADDR *allow, int n_allow)
 	}
 	for (i = 0; err == ERROR_SUCCESS && i < n_allow; i++) {
 		err = permit_v6_prefix(allow[i].u.Byte, 128);
+	}
+	/* 터널 안 IPv6: tun 어댑터로 나가는 것은 터널 안이다. */
+	if (err == ERROR_SUCCESS && tun != NULL) {
+		memset(&via, 0, sizeof(via));
+		via.fieldKey = FWPM_CONDITION_IP_LOCAL_INTERFACE;
+		via.matchType = FWP_MATCH_EQUAL;
+		via.conditionValue.type = FWP_UINT64;
+		via.conditionValue.uint64 = &tun_luid;
+		err = add_filter6(&via, FWP_ACTION_PERMIT, 15, L"ztgate: ipv6 inside the tunnel");
 	}
 	if (err == ERROR_SUCCESS) {
 		err = add_filter6(NULL, FWP_ACTION_BLOCK, 1, L"ztgate: ipv6 outside the full tunnel");
@@ -281,6 +294,7 @@ static int wfp_report(const char *name, int ok)
 int wfp_selftest(void)
 {
 	IN6_ADDR keep[2];
+	NET_LUID lo;
 	int failed = 0;
 
 	if (!elevated()) {
@@ -297,8 +311,12 @@ int wfp_selftest(void)
 	keep[1].u.Byte[15] = 2;
 
 	/* 루프백, 링크 로컬, 멀티캐스트, 서버마다 하나, 나머지를 막는 하나. */
-	failed |= wfp_report("wfp ipv6: block, 1 server", wfp_block_ipv6(keep, 1) == 0 && count_v6_filters() == 5);
-	failed |= wfp_report("wfp ipv6: again, 2 servers", wfp_block_ipv6(keep, 2) == 0 && count_v6_filters() == 6);
+	failed |= wfp_report("wfp ipv6: block, 1 server", wfp_block_ipv6(keep, 1, NULL) == 0 && count_v6_filters() == 5);
+	failed |= wfp_report("wfp ipv6: again, 2 servers", wfp_block_ipv6(keep, 2, NULL) == 0 && count_v6_filters() == 6);
+	/* 터널 어댑터 자리에 루프백 어댑터(번호 1)를 준다. 필터 하나가 는다. */
+	if (ConvertInterfaceIndexToLuid(1, &lo) == NO_ERROR) {
+		failed |= wfp_report("wfp ipv6: and the tunnel adapter", wfp_block_ipv6(keep, 1, &lo) == 0 && count_v6_filters() == 6);
+	}
 	wfp_clear_ipv6();
 	failed |= wfp_report("wfp ipv6: cleared", count_v6_filters() == 0);
 	return failed;

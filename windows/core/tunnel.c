@@ -11,6 +11,7 @@
 #include "wintun.h"
 #include "json.h"
 #include "proto.h"
+#include "ippkt.h"
 #include "posture.h"
 #include "secure.h"
 #include "tunnel.h"
@@ -127,6 +128,7 @@ typedef struct tunnel {
 	/* 전체 터널(서버가 0.0.0.0/0 을 내려 줬다). pins 는 서버 주소마다 터널을 켜기 전의 길로 고정한 /32 다. */
 	int full;
 	int v6_blocked;	/* 전체 터널 동안 IPv6 를 막고 있다 (full_block_ipv6) */
+	int full6;	/* IPv6 전체 터널: 서버가 ::/0 을 주어 ::/1, 8000::/1 을 어댑터에 걸었다 */
 	MIB_IPFORWARD_ROW2 pins[TUNNEL_SERVERS_MAX];
 	int n_pins;
 	int cur_server;
@@ -437,8 +439,8 @@ static void full_off(tunnel_t *t)
 	tlog(t, "[cfg] full tunnel off");
 }
 
-/* 터널은 IPv4 만 싣는다. 전체 터널 동안 터널 밖으로 나가는 IPv6 를 막는다 (wfp_block_ipv6). IPv6 로 적은
- * 서버 주소는 남긴다. 막지 못하면 그렇다고 알리고 IPv4 전체 터널은 그대로 둔다 (전에도 IPv6 는 밖으로 갔다). */
+/* 전체 터널 동안 터널 밖으로 나가는 IPv6 를 막는다 (wfp_block_ipv6). IPv6 로 적은 서버 주소와 이 어댑터(터널
+ * 안 IPv6)로 가는 것은 남긴다. 막지 못하면 그렇다고 알리고 IPv4 전체 터널은 그대로 둔다. */
 static void full_block_ipv6(tunnel_t *t)
 {
 	IN6_ADDR keep[TUNNEL_SERVERS_MAX];
@@ -449,7 +451,7 @@ static void full_block_ipv6(tunnel_t *t)
 			keep[n++] = t->addrs[i].Ipv6.sin6_addr;
 		}
 	}
-	if (wfp_block_ipv6(keep, n) != 0) {
+	if (wfp_block_ipv6(keep, n, &t->luid) != 0) {
 		tlog(t, "[cfg] full tunnel: ipv6 outside the tunnel is NOT blocked (WFP failed)");
 		return;
 	}
@@ -575,6 +577,174 @@ static int route_in(const net_config_t *c, const net_route_t *r)
 	return 0;
 }
 
+/* ---- IPv6 (ADR 0018) ------------------------------------------------------------
+ *
+ * 서버가 -6 으로 IPv6 를 켜면 터널 설정에 IPv6 주소(/64)와 IPv6 경로가 온다. IPv4 와 같은 규칙으로 건다:
+ * 서버의 IPv6 주소를 덮는 경로는 넣지 않고, ::/0 은 ::/1 과 8000::/1 로 건다. IPv6 로 적은 서버가 있으면
+ * ::/0 은 쓰지 않는다 — 그 서버로 가는 길을 고정하지(IPv4 의 /32) 않으므로 서버로 가는 UDP 가 터널로
+ * 들어간다. 어댑터에 IPv6 가 꺼져 있으면 넣지 못한다. IPv4 터널을 내릴 이유가 아니어서 로그만 남긴다.
+ * Linux 의 netcfg.c 와 같다. */
+
+static const char *ip6(const uint8_t a[16], char dst[INET6_ADDRSTRLEN])
+{
+	return inet_ntop(AF_INET6, a, dst, INET6_ADDRSTRLEN);
+}
+
+static int prefix6_covers(const uint8_t net[16], uint8_t bits, const uint8_t a[16])
+{
+	int full = bits / 8, rest = bits % 8;
+
+	if (memcmp(net, a, (size_t)full) != 0) {
+		return 0;
+	}
+	return rest == 0 || ((net[full] ^ a[full]) & (uint8_t)(0xFF << (8 - rest))) == 0;
+}
+
+static void address6_row(const tunnel_t *t, const net_config_t *c, MIB_UNICASTIPADDRESS_ROW *addr)
+{
+	InitializeUnicastIpAddressEntry(addr);
+	addr->InterfaceLuid = t->luid;
+	addr->Address.Ipv6.sin6_family = AF_INET6;
+	memcpy(&addr->Address.Ipv6.sin6_addr, c->tun_ip6, 16);
+	addr->OnLinkPrefixLength = c->prefix6_len;
+	addr->DadState = IpDadStatePreferred;
+}
+
+static int route6_set(tunnel_t *t, const uint8_t a[16], uint8_t prefix_len, int add)
+{
+	char ib[INET6_ADDRSTRLEN];
+	MIB_IPFORWARD_ROW2 row;
+	DWORD err;
+
+	InitializeIpForwardEntry(&row);
+	row.InterfaceLuid = t->luid;
+	row.DestinationPrefix.Prefix.Ipv6.sin6_family = AF_INET6;
+	memcpy(&row.DestinationPrefix.Prefix.Ipv6.sin6_addr, a, 16);
+	row.DestinationPrefix.PrefixLength = prefix_len;
+	row.NextHop.Ipv6.sin6_family = AF_INET6;	/* :: — 이 어댑터에 바로 붙어 있다 */
+	row.Metric = 0;
+	row.Protocol = MIB_IPPROTO_NETMGMT;
+
+	err = add ? CreateIpForwardEntry2(&row) : DeleteIpForwardEntry2(&row);
+	if (add && err != NO_ERROR && err != ERROR_OBJECT_ALREADY_EXISTS) {
+		tlog(t, "[cfg] route %s/%u failed: %lu", ip6(a, ib), prefix_len, err);
+		return -1;
+	}
+	tlog(t, "[cfg] route %c %s/%u", add ? '+' : '-', ip6(a, ib), prefix_len);
+	return 0;
+}
+
+static int route6_in(const net_config_t *c, const net_route6_t *r)
+{
+	int i;
+
+	for (i = 0; i < c->n_routes6; i++) {
+		if (memcmp(c->routes6[i].addr, r->addr, 16) == 0 && c->routes6[i].prefix_len == r->prefix_len) {
+			return 1;
+		}
+	}
+	return 0;
+}
+
+static void route6_change(tunnel_t *t, const net_route6_t *r, int add)
+{
+	static const uint8_t lo_half[16] = { 0 };
+	static const uint8_t hi_half[16] = { 0x80 };
+	char ib[INET6_ADDRSTRLEN];
+	int i, has_v6_server = 0;
+
+	for (i = 0; i < t->n_addrs; i++) {
+		if (t->addrs[i].si_family != AF_INET6) {
+			continue;
+		}
+		has_v6_server = 1;
+		if (r->prefix_len != 0 && prefix6_covers(r->addr, r->prefix_len, t->addrs[i].Ipv6.sin6_addr.u.Byte)) {
+			if (add) {
+				tlog(t, "[cfg] route %s/%u ignored (it covers the server address)", ip6(r->addr, ib), r->prefix_len);
+			}
+			return;
+		}
+	}
+
+	if (r->prefix_len != 0) {
+		route6_set(t, r->addr, r->prefix_len, add);
+		return;
+	}
+	if (add && !t->full6) {
+		if (has_v6_server) {
+			tlog(t, "[cfg] ipv6 full tunnel not used: an IPv6 server address would go into the tunnel");
+			return;
+		}
+		if (route6_set(t, lo_half, 1, 1) < 0) {
+			return;
+		}
+		if (route6_set(t, hi_half, 1, 1) < 0) {
+			route6_set(t, lo_half, 1, 0);
+			return;
+		}
+		t->full6 = 1;
+		tlog(t, "[cfg] ipv6 full tunnel on");
+	}
+	else if (!add && t->full6) {
+		route6_set(t, lo_half, 1, 0);
+		route6_set(t, hi_half, 1, 0);
+		t->full6 = 0;
+		tlog(t, "[cfg] ipv6 full tunnel off");
+	}
+}
+
+static int mtu_set(tunnel_t *t, ADDRESS_FAMILY family, uint16_t mtu);
+
+/* 지금 넣어 둔 IPv6(cur, 처음이면 없음)를 want 에 맞춘다. */
+static void apply6(tunnel_t *t, const net_config_t *cur, const net_config_t *want)
+{
+	int had = t->has_applied && cur->prefix6_len != 0;
+	int addr_changed = !had || want->prefix6_len == 0 || cur->prefix6_len != want->prefix6_len ||
+		memcmp(cur->tun_ip6, want->tun_ip6, 16) != 0;
+	MIB_UNICASTIPADDRESS_ROW addr;
+	char ib[INET6_ADDRSTRLEN];
+	DWORD err;
+	int i;
+
+	if (!had && want->prefix6_len == 0) {
+		return;
+	}
+
+	if (had) {
+		for (i = 0; i < cur->n_routes6; i++) {
+			if (!route6_in(want, &cur->routes6[i])) {
+				route6_change(t, &cur->routes6[i], 0);
+			}
+		}
+		if (addr_changed) {
+			address6_row(t, cur, &addr);
+			DeleteUnicastIpAddressEntry(&addr);
+		}
+	}
+	if (want->prefix6_len == 0) {
+		return;
+	}
+	if (addr_changed) {
+		address6_row(t, want, &addr);
+		err = CreateUnicastIpAddressEntry(&addr);
+		if (err != NO_ERROR && err != ERROR_OBJECT_ALREADY_EXISTS) {
+			tlog(t, "[cfg] ipv6 address %s/%u failed: %lu (IPv6 off on the adapter?)",
+					ip6(want->tun_ip6, ib), want->prefix6_len, err);
+			return;
+		}
+		tlog(t, "[cfg] ipv6 address %s/%u", ip6(want->tun_ip6, ib), want->prefix6_len);
+	}
+	/* IPv6 의 MTU 는 따로다. 1280 아래면 받지 않는다 (RFC 8200) — 그때는 로그만 남는다. */
+	if (addr_changed || cur->mtu != want->mtu) {
+		mtu_set(t, AF_INET6, want->mtu);
+	}
+	for (i = 0; i < want->n_routes6; i++) {
+		if (!had || !route6_in(cur, &want->routes6[i])) {
+			route6_change(t, &want->routes6[i], 1);
+		}
+	}
+}
+
 static void address_row(const tunnel_t *t, const net_config_t *c, MIB_UNICASTIPADDRESS_ROW *addr)
 {
 	InitializeUnicastIpAddressEntry(addr);
@@ -585,13 +755,13 @@ static void address_row(const tunnel_t *t, const net_config_t *c, MIB_UNICASTIPA
 	addr->DadState = IpDadStatePreferred;
 }
 
-static int mtu_set(tunnel_t *t, uint16_t mtu)
+static int mtu_set(tunnel_t *t, ADDRESS_FAMILY family, uint16_t mtu)
 {
 	MIB_IPINTERFACE_ROW iface;
 	DWORD err;
 
 	InitializeIpInterfaceEntry(&iface);
-	iface.Family = AF_INET;
+	iface.Family = family;
 	iface.InterfaceLuid = t->luid;
 
 	err = GetIpInterfaceEntry(&iface);
@@ -601,7 +771,9 @@ static int mtu_set(tunnel_t *t, uint16_t mtu)
 	}
 
 	iface.NlMtu = mtu;
-	iface.SitePrefixLength = 0; /* IPv4에서는 0이어야 SetIpInterfaceEntry가 받아준다 */
+	if (family == AF_INET) {
+		iface.SitePrefixLength = 0; /* IPv4에서는 0이어야 SetIpInterfaceEntry가 받아준다 */
+	}
 
 	err = SetIpInterfaceEntry(&iface);
 	if (err != NO_ERROR) {
@@ -755,7 +927,7 @@ static int netcfg_apply(tunnel_t *t)
 		tlog(t, "[cfg] address %s/%u", ip4(want->tun_ip, ib), want->prefix_len);
 	}
 
-	if ((!t->has_applied || cur->mtu != want->mtu) && mtu_set(t, want->mtu) < 0) {
+	if ((!t->has_applied || cur->mtu != want->mtu) && mtu_set(t, AF_INET, want->mtu) < 0) {
 		return -1;
 	}
 
@@ -772,6 +944,8 @@ static int netcfg_apply(tunnel_t *t)
 			route_add(t, &want->routes[i]);
 		}
 	}
+
+	apply6(t, cur, want);
 
 	if (!t->has_applied ? want->n_domains > 0 : !net_dns_equal(cur, want)) {
 		nrpt_apply(t, want);
@@ -1038,6 +1212,20 @@ static int from_server(const session_t *session, const SOCKADDR_INET *from)
  *   1) 서버는 자기 tun에 write한 뒤 커널이 버리므로 응답이 돌아오지 않고,
  *   2) udp_send()가 last_tx_ms를 10초 안에 계속 갱신해 유휴 keepalive가 영구히 억제되어
  * 결국 서버가 살아 있는데도 30초마다 재핸드셰이크가 돈다. */
+/* 터널로 보낼 IPv6 인가. 출발지가 서버가 준 주소이고, 목적지가 멀티캐스트(ff00::/8 — Windows 가 어댑터마다
+ * 내보내는 mDNS, LLMNR, MLD)나 링크 로컬(fe80::/10)이 아니어야 한다. */
+static int deliverable6(const tunnel_t *t, const uint8_t *ip)
+{
+	return ip[24] != 0xff && !(ip[24] == 0xfe && (ip[25] & 0xc0) == 0x80) &&
+		memcmp(ip + 8, t->applied.tun_ip6, 16) == 0;
+}
+
+/* 로그에 찍을 상위 프로토콜. IPv6 는 바로 다음 머리다 (확장 헤더는 따라가지 않는다). */
+static int inner_proto(const uint8_t *ip)
+{
+	return IP_VERSION(ip) == 6 ? ip[6] : ip[IP_PROTO_OFF];
+}
+
 static int deliverable_dst(const tunnel_t *t, const uint8_t *ip)
 {
 	uint32_t dst;
@@ -1067,7 +1255,8 @@ static void pkt_inner(tunnel_packet_t *p, const uint8_t *ip, uint32_t len)
 {
 	uint32_t ihl;
 
-	if (len < IP_MIN_HDR) {
+	/* 패킷 기록(IPC)의 주소 칸은 IPv4 다. IPv6 패킷은 길이와 와이어만 남긴다. */
+	if (len < IP_MIN_HDR || IP_VERSION(ip) != 4) {
 		return;
 	}
 
@@ -2035,6 +2224,7 @@ static void login_response(tunnel_t *t, const uint8_t *body, int n)
 /* TUN -> UDP. Wintun 링버퍼에 쌓인 패킷을 모두 비운다. */
 static int pump_tun(tunnel_t *t)
 {
+	int v6;
 	session_t *session = &t->session;
 	uint8_t packet[BUF_SIZE];
 	tunnel_packet_t pkt;
@@ -2055,7 +2245,8 @@ static int pump_tun(tunnel_t *t)
 			return -1;
 		}
 
-		if (n < IP_MIN_HDR || IP_VERSION(ip) != 4) {
+		v6 = n >= IPPKT_V6_HDR && IP_VERSION(ip) == 6 && t->applied.prefix6_len != 0;
+		if (!v6 && (n < IP_MIN_HDR || IP_VERSION(ip) != 4)) {
 			if (pkt_log_text(t)) {
 				tlog(t, "[skip] non-IPv4 (ver=%d, %lu bytes)", IP_VERSION(ip), n);
 			}
@@ -2074,9 +2265,9 @@ static int pump_tun(tunnel_t *t)
 			pkt_snap(&pkt, ip, n);
 			pkt_emit(t, &pkt);
 		}
-		else if (!deliverable_dst(t, ip)) {
+		else if (v6 ? !deliverable6(t, ip) : !deliverable_dst(t, ip)) {
 			if (pkt_log_text(t)) {
-				tlog(t, "[skip] non-unicast dst (%lu bytes, proto=%d)", n, ip[IP_PROTO_OFF]);
+				tlog(t, "[skip] non-unicast dst (%lu bytes, proto=%d)", n, inner_proto(ip));
 			}
 			pkt_init(t, &pkt, TUNNEL_DIR_TX, TUNNEL_DROP_NON_UNICAST);
 			pkt.wire_len = n;
@@ -2088,7 +2279,7 @@ static int pump_tun(tunnel_t *t)
 			/* 서버는 이 세션을 이미 내렸으므로 보내도 버려진다. 여기서 막고 이유를
 			 * 올려야 사용자가 "왜 안 통하는지"를 패킷 목록에서 볼 수 있다. */
 			if (pkt_log_text(t)) {
-				tlog(t, "[skip] access denied (%lu bytes, proto=%d)", n, ip[IP_PROTO_OFF]);
+				tlog(t, "[skip] access denied (%lu bytes, proto=%d)", n, inner_proto(ip));
 			}
 			pkt_init(t, &pkt, TUNNEL_DIR_TX, TUNNEL_DROP_DENIED);
 			pkt.wire_len = n;
@@ -2098,7 +2289,7 @@ static int pump_tun(tunnel_t *t)
 		}
 		else {
 			if (pkt_log_text(t)) {
-				tlog(t, "[tun->udp] %lu bytes, proto=%d", n, ip[IP_PROTO_OFF]);
+				tlog(t, "[tun->udp] %lu bytes, proto=%d", n, inner_proto(ip));
 			}
 
 			counter = session->secure.tx_counter;
@@ -2435,8 +2626,9 @@ static int pump_udp(tunnel_t *t)
 				continue;
 		}
 
-		if (n < IP_MIN_HDR || IP_VERSION(ip) != 4) {
-			tlog(t, "[drop] udp: not IPv4 (%d bytes)", n);
+		if (!(n >= IP_MIN_HDR && IP_VERSION(ip) == 4) &&
+				!(n >= IPPKT_V6_HDR && IP_VERSION(ip) == 6 && t->applied.prefix6_len != 0)) {
+			tlog(t, "[drop] udp: not IPv4 / IPv6 (%d bytes)", n);
 			pkt.verdict = TUNNEL_DROP_NON_IPV4;
 			pkt_emit(t, &pkt);
 			continue;
@@ -2445,7 +2637,7 @@ static int pump_udp(tunnel_t *t)
 		pkt_inner(&pkt, ip, (uint32_t)n);
 
 		if (pkt_log_text(t)) {
-			tlog(t, "[udp->tun] %d bytes, proto=%d", n, ip[IP_PROTO_OFF]);
+			tlog(t, "[udp->tun] %d bytes, proto=%d", n, inner_proto(ip));
 		}
 
 		out = WintunAllocateSendPacket(t->tun, (DWORD)n);
