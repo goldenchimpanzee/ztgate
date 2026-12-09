@@ -6,7 +6,7 @@
 ![server](https://img.shields.io/badge/server-Linux%20%C2%B7%20C%20%C2%B7%20epoll-0F1E36)
 ![client](https://img.shields.io/badge/client-Linux%20%C2%B7%20Windows-0F1E36)
 ![crypto](https://img.shields.io/badge/crypto-ECDH%20P--256%20%C2%B7%20AES--256--GCM-1E4E8C)
-![protocol](https://img.shields.io/badge/protocol-v10-1E4E8C)
+![protocol](https://img.shields.io/badge/protocol-v11-1E4E8C)
 ![identity](https://img.shields.io/badge/identity-device%20%2B%20OIDC%20user-2A9D8F)
 ![policy](https://img.shields.io/badge/policy-posture%20%C2%B7%20per--packet%20ACL-2A9D8F)
 
@@ -33,7 +33,7 @@ WireGuard나 IPsec이 하는 일(터널, 키 합의, 암호화)과 Tailscale·Ne
 | 어디까지 가는가 | 내부망 전체 | **적어서 연 곳만.** 규칙이 없으면 터널 대역 밖으로 나가지 못한다 |
 | 설정은 누가 갖는가 | 클라이언트의 설정 파일 | **서버.** 터널 주소와 경로를 서버가 내려 주고, 정책을 고치면 붙어 있는 기기가 따라온다 |
 
-> **상태: v0.9 개발 중 (프로토콜 v10), [변경 기록](CHANGELOG.md).** v7 에서 터널 설정에 내부 DNS 가, v8 에서 공개키 기기 신원이, v9 에서 핸드셰이크의 기기 ID / 포스처 감싸기가 더해져 그 이전 버전과는 통하지 않습니다. v10 은 세션을 끊지 않고 키를 바꾸고, v10 서버는 v9 클라이언트도 받습니다 (서버를 먼저 올립니다). 0.6.0에서 이름을 my_vpn에서 ztgate로 바꿨습니다. Linux 서버, Linux 클라이언트, 앱 커넥터, Windows 클라이언트(서비스 + GUI)가 있습니다. CI가 푸시마다 서버 프로토콜 시험, 전체 경로 시험, 웹 콘솔 시험, 운영 CLI 시험, Keycloak 연동 시험(DPoP 포함)을 돌리고 ([테스트](#테스트)), 서버 패키지(DEB / RPM)와 Windows MSI 를 만듭니다. 암호 프로토콜은 아직 독립적인 보안 검토를 받지 않았습니다. 운영 환경에 두기 전에 [보안 모델](#보안-모델)과 [알려진 제약](#알려진-제약)을 먼저 읽어 주세요.
+> **상태: v0.9 개발 중 (프로토콜 v11), [변경 기록](CHANGELOG.md).** v7 에서 터널 설정에 내부 DNS 가, v8 에서 공개키 기기 신원이, v9 에서 핸드셰이크의 기기 ID / 포스처 감싸기가 더해져 그 이전 버전과는 통하지 않습니다. v10 은 세션을 끊지 않고 키를 바꾸고, v11 은 터널 설정 끝에 IPv6 부분을 붙입니다. v11 서버는 v9, v10 클라이언트도 받습니다 (서버를 먼저 올립니다). 0.6.0에서 이름을 my_vpn에서 ztgate로 바꿨습니다. Linux 서버, Linux 클라이언트, 앱 커넥터, Windows 클라이언트(서비스 + GUI)가 있습니다. CI가 푸시마다 서버 프로토콜 시험, 전체 경로 시험, 웹 콘솔 시험, 운영 CLI 시험, Keycloak 연동 시험(DPoP 포함)을 돌리고 ([테스트](#테스트)), 서버 패키지(DEB / RPM)와 Windows MSI 를 만듭니다. 암호 프로토콜은 아직 독립적인 보안 검토를 받지 않았습니다. 운영 환경에 두기 전에 [보안 모델](#보안-모델)과 [알려진 제약](#알려진-제약)을 먼저 읽어 주세요.
 
 서버를 운영한다면 [ztgate 서버 운영하기](docs/guide/admin.md)와 [운영 참고](docs/guide/admin-reference.md)를, Windows 에서 접속한다면 [사용자 안내서](docs/guide/user.md)를 먼저 읽습니다. 이 둘과 [ztgate 한눈에](docs/guide/intro.md), [용어](docs/guide/glossary.md)를 한 권으로 묶은 [PDF 안내서](docs/guide/ztgate-guide.pdf)도 있습니다. 이 README 는 구조, 프로토콜, 모든 옵션을 다룹니다. 처음 쓰는 사람에게 설치부터 업데이트까지 맡겨 보는 사용성 시험은 [시나리오](docs/trial/scenarios.md)와 [관찰 기록 양식](docs/trial/observation-form.md), 시험 뒤에 서버와 PC 를 되돌리는 `tools/trial/` 로 합니다.
 
@@ -807,6 +807,8 @@ nonce  = 0x00000000 | counter (8B)            패킷마다, 방향마다 다른 
 ```
 tun_ip(4) | prefix_len(1) | n_routes(1) | mtu(2) | n_routes x ( addr(4) | prefix_len(1) )
 | n_dns(1) | n_domains(1) | n_dns x addr(4) | n_domains x ( len(1) | 이름 )        ← v7
+| tun_ip6(16) | prefix6_len(1) | n_routes6(1) | n_dns6(1)
+| n_routes6 x ( addr(16) | prefix_len(1) ) | n_dns6 x addr(16)                     ← v11
 ```
 
 | 값 | 어디서 오는가 |
@@ -815,6 +817,7 @@ tun_ip(4) | prefix_len(1) | n_routes(1) | mtu(2) | n_routes x ( addr(4) | prefix
 | 대역의 prefix, MTU | 서버를 띄울 때의 `-n` / `-m` |
 | 경로 | ACL에서 그 기기의 터널 주소가 출발지에 걸리는 `allow` 규칙들의 목적지 대역 |
 | 내부 DNS (v7) | 서버의 `dns.conf` (`-d`). 서버 2개, 도메인 4개까지 |
+| IPv6 부분 (v11) | 아직 늘 비어 있습니다 (주소와 개수가 모두 0, 19바이트). 서버가 IPv6 를 내주게 되면 IPv4 터널 주소에서 만든 주소, 경로 16개까지, DNS 2개까지가 실립니다 ([ADR 0018](docs/decisions/0018-ipv6-in-tunnel.md)). v9, v10 세션에는 붙이지 않습니다 |
 
 - **경로는 ACL에서 뽑습니다.** 경로 목록을 따로 두면 둘이 어긋납니다. 경로는 있는데 규칙이 없어 터널로 들어간 패킷이 버려지거나, 규칙은 있는데 경로가 없어 터널로 가지도 않습니다.
 - **빼는 것.** `deny` 규칙, 터널 대역 안의 목적지, 목적지가 `any`인 규칙.
