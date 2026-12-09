@@ -632,6 +632,52 @@ check "tun6: the connector removes its ip6 table" \
 check "tun6: ...and puts IPv6 forwarding back" test "$(in_con cat /proc/sys/net/ipv6/conf/all/forwarding)" = 0
 kill "$CLI_PID"; wait "$CLI_PID" 2>/dev/null; CLI_PID=
 
+echo "== 14. server key rotation"
+# ADR 0013. 관리 도구가 하는 일을 손으로 한다: 다음 키를 만들고 SIGHUP (시작), 서버를 멈추고 다음 키를
+# 지금 키로 바꿔 띄운다 (끝내기). 기기 목록은 그대로 두어, 서버가 기록 파일로 공개키를 덮는 길을 본다.
+# 커넥터는 이 시험에서 공유 키 기기라(6절) 옮길 것이 없다 — 회전과 상관없이 붙어 있어야 한다. 커넥터도
+# 공개키 기기면 클라이언트와 같은 run 의 길로 옮긴다.
+restart_server6() {
+	kill "$SRV_PID"; wait "$SRV_PID" 2>/dev/null
+	before=$(ip -o link show type tun | awk -F': ' '{print $2}')
+	stdbuf -oL "$SERVER" -v -k "$WORK/server.key" -6 "${P6}/64" "$PORT" "$DEVICES" "$WORK/acl6.conf" >> "$SLOG" 2>&1 &
+	SRV_PID=$!
+	wait_for 5 sh -c "ip -o link show type tun | awk -F': ' '{print \$2}' | grep -vxF '$before' | grep -q ." \
+		|| { echo "server did not restart"; tail "$SLOG"; exit 1; }
+	SRV_IF=$(ip -o link show type tun | awk -F': ' '{print $2}' | grep -vxF "$before" | head -n 1)
+	ip addr add "$SRV_TUN/24" dev "$SRV_IF"
+	ip -6 addr add "${P6}a00:1/64" dev "$SRV_IF" nodad
+	ip link set "$SRV_IF" mtu 1400 up
+}
+nsenter -t "$NS_PID" -n --preserve-credentials "$CLIENT" -k "$IDENT" -i "$CLI_IF" \
+	run "$SRV_VETH" "$PORT" > "$WORK/client-rot.log" 2>&1 &
+CLI_PID=$!
+nsenter -t "$NS2_PID" -n --preserve-credentials "$CLIENT" -k "$WORK/connector" -i ztgate1 connector 192.0.3.1 "$PORT" v-lan \
+	> "$WORK/connector-rot.log" 2>&1 &
+CON_PID=$!
+wait_for 10 log_has "$WORK/client-rot.log" "] connected"
+wait_for 10 log_has "$WORK/connector-rot.log" "] connected"
+next_pub=$("$SERVER" genkey "$WORK/server.key.next")
+kill -HUP "$SRV_PID"
+check "rotate: the client makes its next identity and the server records it" \
+	wait_for 30 log_has "$WORK/client-rot.log" "[rotate] the server recorded this device's next key"
+check "rotate: the identity file has the next identity for the next key" \
+	sh -c "sed -n 2p '$IDENT' | grep -q '^next [0-9a-f]\{64\} $next_pub [0-9a-f]\{128\}$'"
+check "rotate: the record file lists the client only (the connector has a shared key)" \
+	test "$(sed 1d "$DEVICES.next" | wc -l)" = 1
+mv "$WORK/server.key.next" "$WORK/server.key"
+restart_server6
+check "rotate: after the switch the client connects with its new identity" \
+	wait_for 40 log_has "$WORK/client-rot.log" "[rotate] the server switched keys; this device now uses its new identity"
+check "rotate: the shared-key connector reconnects as before" \
+	wait_for 40 sh -c "[ \$(grep -c '] connected' '$WORK/connector-rot.log') -ge 2 ] && ! grep -q rotate '$WORK/connector-rot.log'"
+check "rotate: the identity file is one line pinned to the new server key" \
+	sh -c "[ \$(wc -l < '$IDENT') = 1 ] && grep -q ' $next_pub\$' '$IDENT'"
+check "rotate: the tunnel works after the switch" wait_for 10 ping_ok "$SRV_TUN"
+check "rotate: ...and the connector's network too" wait_for 10 in_cli ping -6 -c 1 -W 2 "$RES6"
+kill "$CON_PID"; wait "$CON_PID" 2>/dev/null; CON_PID=
+kill "$CLI_PID"; wait "$CLI_PID" 2>/dev/null; CLI_PID=
+
 echo
 if [ "$failed" -eq 0 ]; then
 	echo "all passed"
