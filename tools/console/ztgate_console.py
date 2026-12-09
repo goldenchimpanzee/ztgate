@@ -803,9 +803,10 @@ def view_acl(c, csrf=None, draft=None):
 
 EVENTS = [("", "전체"), ("session_open", "세션 시작"), ("session_close", "세션 끝"), ("auth_denied", "인증 거절"),
           ("enrolled", "기기 등록"), ("access", "ACL 판정"), ("login", "사용자 로그인"), ("logout", "사용자 로그아웃"),
-          ("reload", "정책 다시 읽기"), ("admin", "관리 작업"), ("deploy", "배포")]
+          ("reload", "정책 다시 읽기"), ("admin", "관리 작업"), ("deploy", "배포"), ("rotate", "서버 키 회전")]
 EVENT_KIND = {"session_open": "ok", "session_close": "idle", "auth_denied": "bad", "enrolled": "info",
-              "access": "warn", "login": "info", "logout": "idle", "reload": "info", "admin": "info", "deploy": "info"}
+              "access": "warn", "login": "info", "logout": "idle", "reload": "info", "admin": "info", "deploy": "info",
+              "rotate": "info"}
 # 배포 사건은 끝난 모양에 따라 (mcp/deploy.cjs 의 outcome).
 DEPLOY_TONE = {"installed": "ok", "unchanged": "idle", "built": "info", "failed": "warn", "reverted": "warn",
                "interrupted": "warn", "broken": "bad"}
