@@ -39,8 +39,8 @@ SERVER = os.path.join(ROOT, "server", "bin", "vpn_server")
 PORT = int(next((a for a in sys.argv[1:] if a.isdigit()), 19000))
 # ZTGATE_WORKERS=N 이면 시험 서버를 -w N 으로 띄운다 (워커 여럿에서도 같은 판정이 나오는가).
 WORKERS = ["-w", os.environ["ZTGATE_WORKERS"]] if os.environ.get("ZTGATE_WORKERS") else []
-VERSION = 11           # 보내는 헤더의 버전. v10 클라이언트를 흉내 낼 때만 잠시 바꾼다 (version_tests)
-VERSION_MIN = 10
+VERSION = 11           # 보내는 헤더의 버전. 이전 클라이언트를 흉내 낼 때만 잠시 바꾼다 (rekey_tests, version_tests)
+VERSION_MIN = 9
 
 REQ_HANDSHAKE, RES_HANDSHAKE, DATA, KEEPALIVE, CHALLENGE, AUTH, DENY, ENROLL, LOGIN, DISCONNECT, VERSION_MSG, REKEY = range(1, 13)
 DISCONNECT_CLIENT_EXIT, DISCONNECT_SERVER_SHUTDOWN = 1, 2
@@ -439,14 +439,14 @@ def handshake_tests():
     check("request too short", (c.send(header(REQ_HANDSHAKE) + DEV_ID[:8]), c.recv())[1], "no response")
     check("request without the padding (v8 shape: device id only)",
           (c.send(header(REQ_HANDSHAKE) + DEV_ID), c.recv())[1], "no response")
-    c.send(struct.pack("!BBHI", 9, REQ_HANDSHAKE, 0, 0) + bytes(REQ_LEN))
-    check("an old protocol version (v9): told the range", c.recv(), "VERSION")
-    expect("...as header v11 | min 10 | max 11, no bigger than the request",
+    c.send(struct.pack("!BBHI", 8, REQ_HANDSHAKE, 0, 0) + bytes(REQ_LEN))
+    check("an old protocol version (v8): told the range", c.recv(), "VERSION")
+    expect("...as header v11 | min 9 | max 11, no bigger than the request",
            (c.raw[:2], c.raw[HDR_LEN:], len(c.raw) <= HDR_LEN + len(DEV_ID)),
            (bytes([VERSION, VERSION_MSG]), bytes([VERSION_MIN, VERSION]), True))
     c.send(struct.pack("!BBHI", 12, REQ_HANDSHAKE, 0, 0) + bytes(REQ_LEN))
     check("a newer protocol version (v12): told the range", c.recv(), "VERSION")
-    c.send(struct.pack("!BBHI", 9, AUTH, 0, 0) + bytes(AUTH_LEN))
+    c.send(struct.pack("!BBHI", 8, AUTH, 0, 0) + bytes(AUTH_LEN))
     check("another version's AUTH: not read, no answer", c.recv(), "no response")
     r = c.request()
     check("a request names no device and still gets a challenge", r, "CHALLENGE")
@@ -2114,9 +2114,22 @@ def shutdown_tests(path):
 
 
 def rekey_tests(path):
-    """세션 키의 수명(-L)이 다했을 때 (proto.h 의 "세션 키의 수명"). 서버가 세션을 끝내지 않고
-    REKEY 를 보낸다. 다시 핸드셰이크하는 동안과 그 뒤 REKEY_GRACE_SEC 동안 옛 세션도 받고,
-    서버는 새 세션으로 무엇이든 받기 전까지 옛 키로 보낸다."""
+    """세션 키의 수명(-L)이 다했을 때 (proto.h 의 "세션 키의 수명").
+
+    v9 클라이언트: 서버가 DISCONNECT(REKEY) 로 세션을 끝내고, 다시 핸드셰이크한 세션은 새 번호와
+    새 키로 열린다. 이전 세션의 키로 감싼 패킷은 더 이상 받지 않는다.
+    v10 이후 클라이언트: 서버가 세션을 끝내지 않고 REKEY 를 보낸다. 다시 핸드셰이크하는 동안과 그 뒤
+    REKEY_GRACE_SEC 동안 옛 세션도 받고, 서버는 새 세션으로 무엇이든 받기 전까지 옛 키로 보낸다."""
+    global VERSION
+    VERSION = 9
+    try:
+        rekey_v9_tests(path).stop()
+    finally:
+        VERSION = 11
+    return rekey_v10_tests(path)
+
+
+def rekey_v10_tests(path):
     GRACE = 10
     srv = Server(path, opts=["-L", "3"])
     c = Client()
@@ -2180,9 +2193,43 @@ def rekey_tests(path):
     return srv
 
 
+def rekey_v9_tests(path):
+    DISCONNECT_REKEY = 3
+    srv = Server(path, opts=["-L", "2"])
+    c = Client()
+    idx = session(c)
+    expect("rekey v9: a v9 client is answered in v9", c.raw[0], 9)
+    old = SESSIONS[idx][:]
+
+    r = None
+    for _ in range(5):
+        r = c.recv()
+        if r is not None and r[0] == DISCONNECT:
+            break
+    expect("rekey: the server ends the session when its key is old",
+           r and (r[0], r[1] == idx, r[2]), (DISCONNECT, True, bytes([DISCONNECT_REKEY])))
+
+    new = session(c)
+    expect("rekey: the next handshake opens a new session", new != idx, True)
+    expect("rekey: ...with new keys", SESSIONS[new][0] != old[0] and SESSIONS[new][1] != old[1], True)
+
+    # 새 세션부터 본다. 옛 세션이 답하지 않는 것을 기다리는 동안 새 세션도 수명(2초)이 다할 수 있다.
+    c.drain()
+    c.send(keepalive(new))
+    r = c.recv()
+    expect("rekey: the new session answers", r and r[0], KEEPALIVE)
+    c.send(keepalive(idx))
+    r = c.recv()        # 그동안 새 세션의 DISCONNECT 가 올 수 있다 — 옛 번호로 온 답만 따진다
+    expect("rekey: the old session no longer answers", describe(r) if r and r[1] == idx else "no response", "no response")
+
+    reasons = [e["reason"] for e in srv.events() if e["event"] == "session_close" and e.get("session") == "%08x" % idx]
+    expect("rekey: audited as rekey", reasons, ["rekey"])
+    return srv
+
+
 def version_tests(path):
-    """한 버전 아래(v10)의 클라이언트 (docs/decisions/0012, 0018). 서버는 세션을 연 버전으로 답하고,
-    v10 세션의 터널 설정에는 IPv6 부분을 붙이지 않는다. v11 세션에는 붙인다 (지금은 비어 있다).
+    """이전 버전(v9, v10)의 클라이언트 (docs/decisions/0012, 0018). 서버는 세션을 연 버전으로 답하고,
+    v9 / v10 세션의 터널 설정에는 IPv6 부분을 붙이지 않는다. v11 세션에는 붙인다 (지금은 비어 있다).
     config() 는 VERSION 의 모양만 읽으므로, 다른 모양이 오면 "malformed" 가 된다."""
     global VERSION
     fd, dns_path = tempfile.mkstemp(prefix="dns.", suffix=".conf")
@@ -2191,7 +2238,7 @@ def version_tests(path):
     want = "10.0.0.3/24 mtu 1400 routes - dns corp.example@10.0.0.53"
     srv = Server(path, opts=["-d", dns_path])
     try:
-        for v in (VERSION_MIN, VERSION):
+        for v in (9, 10, 11):
             VERSION = v
             try:
                 c = Client()

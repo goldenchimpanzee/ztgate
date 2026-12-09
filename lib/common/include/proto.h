@@ -17,9 +17,14 @@ extern "C" {
 #define PROTOCOL_VERSION 11 /* 서버와 클라이언트가 같은 값을 쓴다. 2: 기기 인증, 3: 세션 암호화, 4: 서버가 터널 설정을 내려 준다, 5: 사용자 로그인, 6: 이름을 ztgate 로 바꾸며 키 유도 / 거절 / 등록 코드의 라벨을 바꿈, 7: 터널 설정에 내부 DNS, 8: 등록이 기기 공개키를 올리고 서버 공개키를 받는다, 9: 핸드셰이크가 기기 ID 를 감싸 보낸다, 10: 세션을 끊지 않고 키를 바꾼다 (REKEY), 11: 터널 설정에 IPv6 부분 */
 
 /* 서버가 받는 가장 낮은 버전. 서버는 [PROTOCOL_VERSION_MIN, PROTOCOL_VERSION] 밖의 REQ 에 VERSION 으로
- * 그 범위를 알려 준다 (docs/decisions/0012-version-compat.md). v10 과 v11 은 터널 설정(net_config)의
- * 끝만 다르다. 서버는 세션마다 그 세션을 연 버전을 기억해 그 버전의 모양으로 답한다. */
-#define PROTOCOL_VERSION_MIN 10
+ * 그 범위를 알려 준다 (docs/decisions/0012-version-compat.md). 서버는 세션마다 그 세션을 연 버전을
+ * 기억해 그 버전의 모양으로 답한다. v9 와 v10 은 메시지 모양이 같고, v9 세션에는 REKEY 대신 예전처럼
+ * DISCONNECT(REKEY) 를 보낸다. v11 은 터널 설정(net_config)의 끝만 다르다.
+ *
+ * v10 은 내보내지 않았다. 배포된 서버와 클라이언트(0.9.5)가 v9 라, v11 서버도 v9 를 받는다.
+ * v9 는 v11 이 배포된 뒤의 다음 버전에서 뗀다. */
+#define PROTOCOL_VERSION_MIN 9
+#define PROTOCOL_VERSION_REKEY 10	/* REKEY 를 알아듣는 가장 낮은 버전 */
 #define PROTOCOL_VERSION_IPV6 11	/* net_config 에 IPv6 부분이 붙는 가장 낮은 버전 */
 
 #define TUN_MTU		1400
@@ -154,7 +159,10 @@ typedef enum DISCONNECT_REASON {
  * 옛 것을 남긴다. 서버는 새 세션으로 무엇이든 하나 받을 때까지 옛 키로 보내고, 받은 뒤
  * REKEY_GRACE_SEC 동안 옛 번호로 온 것을 옛 키로 받는다. 클라이언트는 RES 를 받는 순간 새 키로
  * 보내고, 옛 키로는 REKEY_GRACE_SEC 동안 받기만 한다. REKEY 를 보낸 지, 또는 새 세션을 연 지
- * REKEY_TIMEOUT_SEC 안에 새 세션이 확인되지 않으면 서버는 DISCONNECT(REKEY) 로 끝낸다.
+ * REKEY_TIMEOUT_SEC 안에 새 세션이 확인되지 않으면 서버는 예전처럼 DISCONNECT(REKEY) 로 끝낸다.
+ *
+ * v9: 서버는 DISCONNECT(REKEY) 를 보내고 세션을 내린다. 클라이언트는 바로 다시 핸드셰이크하고,
+ * 그 사이(왕복 두 번)의 패킷을 잃는다.
  *
  * counter 는 GCM nonce 이므로 같은 키로 같은 값을 두 번 쓰면 안 된다. 64bit 라 다 쓸 일은
  * 없지만, 같은 키로 감싼 양이 많을수록 안전 여유가 준다. SECURE_COUNTER_LIMIT 은 서버가
