@@ -849,8 +849,8 @@ static void nrpt_apply(tunnel_t *t, const net_config_t *c)
 {
 	/* 도메인마다 ".corp.example"(그 아래 이름)과 "corp.example"(그 이름 자신) 둘을 적는다. */
 	wchar_t names[NET_MAX_DOMAINS * 2 * (NET_DOMAIN_MAX + 2) + 1];
-	wchar_t servers[NET_MAX_DNS * (INET_ADDRSTRLEN + 1)];
-	char ib[INET_ADDRSTRLEN];
+	wchar_t servers[NET_MAX_DNS * 2 * (INET6_ADDRSTRLEN + 1)];
+	char ib[INET6_ADDRSTRLEN];
 	DWORD v;
 	HKEY key;
 	LSTATUS err;
@@ -873,6 +873,12 @@ static void nrpt_apply(tunnel_t *t, const net_config_t *c)
 		size_t len = wcslen(servers);
 		swprintf(servers + len, sizeof(servers) / sizeof(servers[0]) - len, L"%s%hs",
 				i == 0 ? L"" : L";", ip4(c->dns[i], ib));
+	}
+	/* IPv6 서버는 서버가 터널 안 IPv6 를 줄 때만 온다. */
+	for (i = 0; i < c->n_dns6; i++) {
+		size_t len = wcslen(servers);
+		swprintf(servers + len, sizeof(servers) / sizeof(servers[0]) - len, L"%s%hs",
+				len == 0 ? L"" : L";", ip6(c->dns6[i], ib));
 	}
 
 	err = RegCreateKeyExW(HKEY_LOCAL_MACHINE, NRPT_KEY, 0, NULL, REG_OPTION_VOLATILE,

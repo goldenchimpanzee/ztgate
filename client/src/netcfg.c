@@ -548,10 +548,12 @@ static int run_resolvectl(char *const argv[])
 
 static void dns_apply(netcfg_t *n, const net_config_t *want)
 {
-	char ips[NET_MAX_DNS][INET_ADDRSTRLEN];
+	char ips[NET_MAX_DNS * 2][INET6_ADDRSTRLEN];
 	char doms[NET_MAX_DOMAINS][NET_DOMAIN_MAX + 2];
-	char *argv[3 + NET_MAX_DOMAINS + 1];
-	int i, k;
+	char *argv[3 + NET_MAX_DNS * 2 + NET_MAX_DOMAINS + 1];
+	char list[NET_MAX_DNS * 2 * (INET6_ADDRSTRLEN + 2)];
+	size_t off = 0;
+	int i, k, n_ips = 0;
 
 	if (want->n_domains == 0) {
 		argv[0] = "resolvectl";
@@ -564,12 +566,24 @@ static void dns_apply(netcfg_t *n, const net_config_t *want)
 		return;
 	}
 
+	/* IPv4 서버 뒤에 IPv6 서버 (서버가 터널 안 IPv6 를 줄 때만 온다). */
+	for (i = 0; i < want->n_dns; i++) {
+		ip4(want->dns[i], ips[n_ips++]);
+	}
+	for (i = 0; i < want->n_dns6; i++) {
+		inet_ntop(AF_INET6, want->dns6[i], ips[n_ips++], INET6_ADDRSTRLEN);
+	}
+	list[0] = '\0';
+	for (i = 0; i < n_ips; i++) {
+		off += (size_t)snprintf(list + off, sizeof(list) - off, "%s%s", i == 0 ? "" : ", ", ips[i]);
+	}
+
 	k = 0;
 	argv[k++] = "resolvectl";
 	argv[k++] = "dns";
 	argv[k++] = n->ifname;
-	for (i = 0; i < want->n_dns; i++) {
-		argv[k++] = (char *)ip4(want->dns[i], ips[i]);
+	for (i = 0; i < n_ips; i++) {
+		argv[k++] = ips[i];
 	}
 	argv[k] = NULL;
 	if (run_resolvectl(argv) < 0) {
@@ -590,8 +604,7 @@ static void dns_apply(netcfg_t *n, const net_config_t *want)
 	}
 
 	for (i = 0; i < want->n_domains; i++) {
-		printf("[cfg] dns: %s -> %s%s%s\n", want->domains[i], ips[0],
-				want->n_dns > 1 ? ", " : "", want->n_dns > 1 ? ips[1] : "");
+		printf("[cfg] dns: %s -> %s\n", want->domains[i], list);
 	}
 }
 
