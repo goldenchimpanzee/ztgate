@@ -2,6 +2,7 @@
 #include <netinet/in.h>
 #include <stddef.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/random.h>
 
@@ -10,7 +11,9 @@
 #include "audit.h"
 #include "tcp.h"
 
-static peer_t peers[MAX_PEERS];
+/* peer_init 이 한 번 잡고 서버가 끝날 때까지 둔다. */
+static peer_t *peers;
+static int32_t npeers;
 
 /* 세션을 터널 주소와 기기 ID 로 찾는 색인. tun 에서 읽은 패킷마다 목적지 주소로 세션을
  * 찾으므로, 표를 처음부터 훑으면 세션 수만큼 느려진다. 버킷마다 그 버킷에 든 자리를
@@ -18,11 +21,9 @@ static peer_t peers[MAX_PEERS];
  *
  * 색인에 들어가는 값은 인증을 마친 세션의 것뿐이다 (터널 주소는 기기 목록이 정하고, 기기
  * ID 는 서명이 맞은 기기의 것이다). 밖에서 같은 버킷으로 몰리는 값을 골라 넣을 수 없다. */
-#define PEER_BUCKETS (MAX_PEERS * 2)
-_Static_assert((PEER_BUCKETS & (PEER_BUCKETS - 1)) == 0, "PEER_BUCKETS must be a power of two");
-
-static int32_t ip_head[PEER_BUCKETS], ip_next[MAX_PEERS];
-static int32_t id_head[PEER_BUCKETS], id_next[MAX_PEERS];
+static uint32_t nbuckets;	/* 자리 수의 두 배 이상인 2의 거듭제곱 */
+static int32_t *ip_head, *ip_next;
+static int32_t *id_head, *id_next;
 
 static uint32_t mix(uint32_t v)
 {
@@ -32,7 +33,7 @@ static uint32_t mix(uint32_t v)
 
 static uint32_t ip_bucket(struct in_addr a)
 {
-	return mix(ntohl(a.s_addr)) & (PEER_BUCKETS - 1);
+	return mix(ntohl(a.s_addr)) & (nbuckets - 1);
 }
 
 static uint32_t id_bucket(const uint8_t id[DEVICE_ID_LEN])
@@ -40,7 +41,7 @@ static uint32_t id_bucket(const uint8_t id[DEVICE_ID_LEN])
 	uint32_t v;
 
 	memcpy(&v, id, sizeof(v));
-	return mix(v) & (PEER_BUCKETS - 1);
+	return mix(v) & (nbuckets - 1);
 }
 
 static void chain_del(int32_t *head, int32_t *next, uint32_t b, int32_t slot)
@@ -133,7 +134,7 @@ peer_t *peer_find_idx(uint32_t idx)
 {
 	uint32_t slot = idx & IDX_SLOT_MASK;
 
-	if (slot >= MAX_PEERS){
+	if (slot >= (uint32_t)npeers){
 		return NULL;
 	}
 
@@ -215,7 +216,7 @@ void peer_check_expired(void) {
 	}
 	checked_at = now;
 
-	for (i = 0; i < MAX_PEERS; i++){
+	for (i = 0; i < npeers; i++){
 		if(peers[i].used){
 			if (now - peers[i].last_seen > SESSION_TIMEOUT_SEC){
 				audit_session_close(&peers[i], "expired");
@@ -247,7 +248,7 @@ peer_t *peer_register(struct in_addr inner, const uint8_t id[DEVICE_ID_LEN],
 	if (peer) {
 		slot = (int32_t)(peer - peers);
 	} else {
-		for (i = 0; i < MAX_PEERS; i++){
+		for (i = 0; i < npeers; i++){
 			if (!peers[i].used) {
 				slot = i;
 				break;
@@ -311,7 +312,7 @@ int peer_drop_if(int (*due)(const peer_t *peer, void *arg),
 	int32_t i;
 	int n = 0;
 
-	for (i = 0; i < MAX_PEERS; i++) {
+	for (i = 0; i < npeers; i++) {
 		if (peers[i].used && (due == NULL || due(&peers[i], arg))) {
 			before(&peers[i], arg);
 			peer_drop(&peers[i], reason);
@@ -326,24 +327,43 @@ void peer_each(void (*fn)(peer_t *peer, void *arg), void *arg)
 {
 	int32_t i;
 
-	for (i = 0; i < MAX_PEERS; i++) {
+	for (i = 0; i < npeers; i++) {
 		if (peers[i].used) {
 			fn(&peers[i], arg);
 		}
 	}
 }
 
-void peer_init(void)
+int peer_init(int max)
 {
 	int32_t i;
 
-	memset(peers, 0, sizeof(peers));
-	for (i = 0; i < MAX_PEERS; i++) {
+	if (max < 1 || max > PEERS_LIMIT) {
+		return -1;
+	}
+	for (nbuckets = 2; nbuckets < (uint32_t)max * 2; nbuckets <<= 1) {
+	}
+	peers = calloc((size_t)max, sizeof(*peers));
+	ip_next = calloc((size_t)max, sizeof(*ip_next));
+	id_next = calloc((size_t)max, sizeof(*id_next));
+	ip_head = malloc(nbuckets * sizeof(*ip_head));
+	id_head = malloc(nbuckets * sizeof(*id_head));
+	if (!peers || !ip_next || !id_next || !ip_head || !id_head) {
+		return -1;
+	}
+	npeers = max;
+	for (i = 0; i < npeers; i++) {
 		pthread_mutex_init(&peers[i].lock, NULL);
 	}
 	/* 0xff 바이트로 채우면 int32_t 가 모두 -1 (빈 사슬)이 된다. */
-	memset(ip_head, 0xff, sizeof(ip_head));
-	memset(id_head, 0xff, sizeof(id_head));
+	memset(ip_head, 0xff, nbuckets * sizeof(*ip_head));
+	memset(id_head, 0xff, nbuckets * sizeof(*id_head));
+	return 0;
+}
+
+int peer_capacity(void)
+{
+	return npeers;
 }
 
 peer_t *peer_lookup(struct in_addr inner)
@@ -360,7 +380,7 @@ peer_t *peer_lookup(struct in_addr inner)
 
 const peer_t *peer_at(int i)
 {
-	if (i < 0 || i >= MAX_PEERS || !peers[i].used) {
+	if (i < 0 || i >= npeers || !peers[i].used) {
 		return NULL;
 	}
 

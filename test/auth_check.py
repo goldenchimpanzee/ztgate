@@ -2114,6 +2114,41 @@ def scale_device(i):
     return dev_id, dev_key, "10.0.%d.%d" % (1 + i // 250, 1 + i % 250)
 
 
+def capacity_tests(path):
+    """세션 표의 크기를 띄울 때 정하는가 (-S). 표가 차면 가장 오래 조용한 세션의 자리를 준다."""
+    for bad in ("0", "65537", "8x"):
+        p = subprocess.run([SERVER, "-S", bad, str(PORT), path], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        expect("capacity: -S %s refused" % bad,
+               p.returncode != 0 and b"invalid number of sessions" in p.stdout, True)
+
+    srv = Server(path, opts=["-n", "16", "-S", "8"])
+    try:
+        c = Client()
+        idxs = []
+        for i in range(10):
+            dev_id, dev_key, _ = scale_device(i)
+            r = c.request(dev_id)
+            r = r and r[0] == CHALLENGE and c.auth(r[2], key=dev_key, dev_id=dev_id)
+            if not r or r[0] != RES_HANDSHAKE:
+                break
+            idxs.append(r[1])
+            time.sleep(1.05)	# last_seen 은 초 단위다. 가장 오래된 것이 하나로 정해지게 한다.
+
+        expect("capacity: all ten handshakes succeed", len(idxs), 10)
+        expect("capacity: the table holds 8", len(srv.status()["sessions"]), 8)
+        expect("capacity: the two oldest were evicted", srv.text().count("table full evicting"), 2)
+        expect("capacity: slots stay below 8", max(i & 0xFFFF for i in idxs) < 8, True)
+        for name, idx, want in (("oldest", idxs[0], None), ("newest", idxs[-1], KEEPALIVE)):
+            c.drain()
+            c.send(keepalive(idx))
+            r = c.recv()
+            expect("capacity: the %s session %s" % (name, "answers" if want else "is gone"),
+                   r[0] if r and r[1] == idx else None, want)
+    finally:
+        srv.stop()
+    return srv
+
+
 def scale_tests(srv):
     """기기 SCALE_DEVICES 대가 한꺼번에 붙어도 밀려나는 세션 없이 모두 남는가.
 
@@ -2556,6 +2591,7 @@ def main():
         finally:
             srv_scale.stop()
             logs.append(srv_scale.text())
+        logs.append(capacity_tests(path).text())
 
         global failed
         print("%-4s %-52s %s" % ("FAIL" if srv.socket_left else "ok", "status: socket file removed on exit",

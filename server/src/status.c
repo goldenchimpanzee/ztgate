@@ -179,7 +179,7 @@ static void build(int acl_enabled)
 	put("\"flows\":{\"enabled\":%s,\"open\":%d},", flow_enabled() ? "true" : "false", flow_count());
 
 	put("\"sessions\":[");
-	for (i = 0; i < MAX_PEERS; i++) {
+	for (i = 0; i < peer_capacity(); i++) {
 		p = peer_at(i);
 		/* 등록용 세션은 기기의 세션이 아니다. 목록에 섞이면 없는 기기가 붙어 있는 것처럼 보인다. */
 		if (p == NULL || p->enroll) {

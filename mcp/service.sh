@@ -8,6 +8,7 @@
 #
 # server.env 에 FORWARD_OUT=<인터페이스> 가 있으면 tun-up 이 그 인터페이스로의 전달을 켠다.
 # SESSION_LIFETIME=<초> 가 있으면 세션 키를 그 주기로 바꾼다 (vpn_server -L, 기본 3600).
+# MAX_SESSIONS=<수> 가 있으면 동시 세션을 그만큼 받는다 (vpn_server -S, 기본 4096, 많아야 65536).
 
 set -eu
 
@@ -97,6 +98,11 @@ run)
 	# 세션 키의 수명. 적지 않으면 서버의 기본값(1시간)이다.
 	if [ -n "${SESSION_LIFETIME:-}" ]; then
 		args+=(-L "$SESSION_LIFETIME")
+	fi
+
+	# 세션 표의 크기. 적지 않으면 서버의 기본값(4096)이다.
+	if [ -n "${MAX_SESSIONS:-}" ]; then
+		args+=(-S "$MAX_SESSIONS")
 	fi
 
 	# 내부 DNS 는 dns.conf 가 있을 때만 내려 준다 (README 의 "내부 DNS").

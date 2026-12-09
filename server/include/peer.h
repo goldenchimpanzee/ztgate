@@ -11,11 +11,12 @@
 #include "secure.h"
 #include "policy.h"
 
-#define MAX_PEERS 4096
+/* 동시 세션 수. 서버를 띄울 때 정한다 (-S, server.env 의 MAX_SESSIONS). 세션 번호의 아래
+ * IDX_SLOT_BIT 가 표의 자리 번호라 그보다 크게는 둘 수 없다. */
+#define PEERS_DEFAULT 4096
 #define IDX_SLOT_BIT 16
 #define IDX_SLOT_MASK ((1u << IDX_SLOT_BIT) -1)
-
-_Static_assert(MAX_PEERS <= (1 << IDX_SLOT_BIT), "MAX_PEERS exceeds slot bits");
+#define PEERS_LIMIT (1 << IDX_SLOT_BIT)
 
 /* 감사 로그가 "이 세션이 이 목적지에 닿았다"를 목적지마다 한 번씩만 적으려고 기억하는
  * 자리 (audit.c). */
@@ -110,7 +111,8 @@ typedef struct peer {
 
 void peer_check_expired(void);
 void peer_touch(peer_t *peer, const net_ep_t *outer, socklen_t len);
-void peer_init(void);
+/* 자리 max 개짜리 표를 잡는다 (1..PEERS_LIMIT). 메모리가 없거나 범위 밖이면 -1. */
+int peer_init(int max);
 /* 인증을 마친 기기 id 의 세션을 터널 주소 inner 에 연다. */
 peer_t *peer_register(struct in_addr inner, const uint8_t id[DEVICE_ID_LEN],
                         const net_ep_t *outer, socklen_t len);
@@ -143,5 +145,8 @@ peer_t *peer_find_device(const uint8_t id[DEVICE_ID_LEN]);
 
 /* slot i 의 세션. 비어 있으면 NULL. 상태를 내보낼 때 표를 훑는 데 쓴다. */
 const peer_t *peer_at(int i);
+
+/* 표의 자리 수. peer_at 은 0 부터 이것 미만까지 받는다. */
+int peer_capacity(void);
 
 #endif
