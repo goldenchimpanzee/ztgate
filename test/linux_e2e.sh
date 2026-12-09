@@ -575,7 +575,7 @@ P6=fd5a:7467:6174::
 NET6=fd00:e2e:77::/64
 cat > "$WORK/acl6.conf" <<EOF
 10.0.0.0/24   $SRV_TUN   icmp  any  allow
-${P6}/64      ${P6}1     icmp  any  allow
+${P6}/64      ${P6}a00:1     icmp  any  allow
 ${P6}/64      $NET6      icmp  any  allow
 any           any        any   any  deny
 ${P6}/64      any        any   any  allow  fulltunnel
@@ -594,7 +594,7 @@ wait_for 5 sh -c "ip -o link show type tun | awk -F': ' '{print \$2}' | grep -vx
 	|| { echo "server did not start with -6"; tail "$SLOG"; exit 1; }
 SRV_IF=$(ip -o link show type tun | awk -F': ' '{print $2}' | grep -vxF "$before" | head -n 1)
 ip addr add "$SRV_TUN/24" dev "$SRV_IF"
-ip -6 addr add "${P6}1/64" dev "$SRV_IF" nodad
+ip -6 addr add "${P6}a00:1/64" dev "$SRV_IF" nodad
 ip link set "$SRV_IF" mtu 1400 up
 CLI6=$(python3 -c 'import ipaddress, sys; print(ipaddress.IPv6Address(int(ipaddress.IPv6Address(sys.argv[1])) | int(ipaddress.IPv4Address(sys.argv[2]))))' "$P6" "$CLI_TUN")
 nsenter -t "$NS_PID" -n --preserve-credentials "$CLIENT" -k "$IDENT" -i "$CLI_IF" \
@@ -605,7 +605,7 @@ check "tun6: the tun has the IPv6 address made from the IPv4 one ($CLI6)" \
 	sh -c "nsenter -t $NS_PID -n --preserve-credentials ip -o -6 addr show $CLI_IF | grep -q '$CLI6/64'"
 check "tun6: route from the IPv6 allow rule ($NET6)" \
 	sh -c "nsenter -t $NS_PID -n --preserve-credentials ip -6 route show $NET6 | grep -q $CLI_IF"
-check "tun6: ping6 the server's tunnel address" in_cli ping -6 -c 1 -W 2 "${P6}1"
+check "tun6: ping6 the server's tunnel address" in_cli ping -6 -c 1 -W 2 "${P6}a00:1"
 check "tun6: a denied IPv6 address answers 'administratively prohibited'" \
 	sh -c "nsenter -t $NS_PID -n --preserve-credentials ping -6 -c 1 -W 2 ${P6}99 2>&1 | grep -qi 'prohibited'"
 check "tun6: IPv4 still goes through" ping_ok "$SRV_TUN"
