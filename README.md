@@ -6,7 +6,7 @@
 ![server](https://img.shields.io/badge/server-Linux%20%C2%B7%20C%20%C2%B7%20epoll-0F1E36)
 ![client](https://img.shields.io/badge/client-Linux%20%C2%B7%20Windows-0F1E36)
 ![crypto](https://img.shields.io/badge/crypto-ECDH%20P--256%20%C2%B7%20AES--256--GCM-1E4E8C)
-![protocol](https://img.shields.io/badge/protocol-v11-1E4E8C)
+![protocol](https://img.shields.io/badge/protocol-v12-1E4E8C)
 ![identity](https://img.shields.io/badge/identity-device%20%2B%20OIDC%20user-2A9D8F)
 ![policy](https://img.shields.io/badge/policy-posture%20%C2%B7%20per--packet%20ACL-2A9D8F)
 
@@ -33,7 +33,7 @@ WireGuard나 IPsec이 하는 일(터널, 키 합의, 암호화)과 Tailscale·Ne
 | 어디까지 가는가 | 내부망 전체 | **적어서 연 곳만.** 규칙이 없으면 터널 대역 밖으로 나가지 못한다 |
 | 설정은 누가 갖는가 | 클라이언트의 설정 파일 | **서버.** 터널 주소와 경로를 서버가 내려 주고, 정책을 고치면 붙어 있는 기기가 따라온다 |
 
-> **상태: v0.9 개발 중 (프로토콜 v11), [변경 기록](CHANGELOG.md).** v7 에서 터널 설정에 내부 DNS 가, v8 에서 공개키 기기 신원이, v9 에서 핸드셰이크의 기기 ID / 포스처 감싸기가 더해져 그 이전 버전과는 통하지 않습니다. v10 은 세션을 끊지 않고 키를 바꾸고, v11 은 터널 설정 끝에 IPv6 부분을 붙입니다. v11 서버는 v9, v10 클라이언트도 받습니다 (서버를 먼저 올립니다). 0.6.0에서 이름을 my_vpn에서 ztgate로 바꿨습니다. Linux 서버, Linux 클라이언트, 앱 커넥터, Windows 클라이언트(서비스 + GUI)가 있습니다. CI가 푸시마다 서버 프로토콜 시험, 전체 경로 시험, 웹 콘솔 시험, 운영 CLI 시험, Keycloak 연동 시험(DPoP 포함)을 돌리고 ([테스트](#테스트)), 서버 패키지(DEB / RPM)와 Windows MSI 를 만듭니다. 암호 프로토콜은 아직 독립적인 보안 검토를 받지 않았습니다. 운영 환경에 두기 전에 [보안 모델](#보안-모델)과 [알려진 제약](#알려진-제약)을 먼저 읽어 주세요.
+> **상태: v0.9 개발 중 (프로토콜 v12), [변경 기록](CHANGELOG.md).** v7 에서 터널 설정에 내부 DNS 가, v8 에서 공개키 기기 신원이, v9 에서 핸드셰이크의 기기 ID / 포스처 감싸기가 더해져 그 이전 버전과는 통하지 않습니다. v10 은 세션을 끊지 않고 키를 바꾸고, v11 은 터널 설정 끝에 IPv6 부분을 붙이고, v12 는 keepalive 에 서버 키 회전의 상태를 싣습니다. v12 서버는 v9 ~ v11 클라이언트도 받습니다 (서버를 먼저 올립니다). 0.6.0에서 이름을 my_vpn에서 ztgate로 바꿨습니다. Linux 서버, Linux 클라이언트, 앱 커넥터, Windows 클라이언트(서비스 + GUI)가 있습니다. CI가 푸시마다 서버 프로토콜 시험, 전체 경로 시험, 웹 콘솔 시험, 운영 CLI 시험, Keycloak 연동 시험(DPoP 포함)을 돌리고 ([테스트](#테스트)), 서버 패키지(DEB / RPM)와 Windows MSI 를 만듭니다. 암호 프로토콜은 아직 독립적인 보안 검토를 받지 않았습니다. 운영 환경에 두기 전에 [보안 모델](#보안-모델)과 [알려진 제약](#알려진-제약)을 먼저 읽어 주세요.
 
 서버를 운영한다면 [ztgate 서버 운영하기](docs/guide/admin.md)와 [운영 참고](docs/guide/admin-reference.md)를, Windows 에서 접속한다면 [사용자 안내서](docs/guide/user.md)를 먼저 읽습니다. 이 둘과 [ztgate 한눈에](docs/guide/intro.md), [용어](docs/guide/glossary.md)를 한 권으로 묶은 [PDF 안내서](docs/guide/ztgate-guide.pdf)도 있습니다. 이 README 는 구조, 프로토콜, 모든 옵션을 다룹니다. 처음 쓰는 사람에게 설치부터 업데이트까지 맡겨 보는 사용성 시험은 [시나리오](docs/trial/scenarios.md)와 [관찰 기록 양식](docs/trial/observation-form.md), 시험 뒤에 서버와 PC 를 되돌리는 `tools/trial/` 로 합니다.
 
@@ -424,7 +424,7 @@ mcp/install.sh                 # 일반 계정으로 실행한다. 필요한 곳
 | `/etc/ztgate/acl-hosts` | ACL 의 `host=` 이름의 주소. `ztgate-hosts.timer` 가 쓴다. 손으로 고치지 않는다 |
 | `/etc/ztgate/idp.conf`, `jwks.json` | 있으면 사용자 로그인을 받는다 |
 | `/etc/ztgate/dns.conf` | 있으면 내부 DNS 를 기기에 내려 준다 |
-| `/etc/ztgate/server.key` | 서버 키. 설치할 때 한 번 만든다. 서버가 지키는 비밀은 이것 하나다. 바꾸면 등록 코드로 올라온 기기가 모두 다시 등록해야 한다 |
+| `/etc/ztgate/server.key` | 서버 키. 설치할 때 한 번 만든다. 서버가 지키는 비밀은 이것 하나다. 바꿀 때는 `ztgate serverkey` 로 회전한다 ([서버 키 바꾸기](#서버-키-바꾸기)). 파일만 갈아 끼우면 등록 코드로 올라온 기기가 모두 다시 등록해야 한다 |
 | `/var/log/ztgate/audit.log` | 감사 로그 (사건마다 JSON 한 줄) |
 | `/run/ztgate/status.sock` | 상태 소켓 (`ztgate` 계정과 root 만) |
 
@@ -527,6 +527,24 @@ vpn_client ztgate 203.0.113.10,203.0.113.11 9000     # Windows 콘솔. GUI 는 �
 
   주 서버가 죽으면 부 서버는 마지막으로 받은 설정으로 계속 받습니다. 그동안 새 기기 등록과 설정 변경은 멈춥니다. 부 서버를 주 서버로 올리려면 그 서버의 `.sync-primary` 를 지우고 `sync.conf` 를 옮깁니다.
 - 떠다니는 주소(VIP, keepalived 등) 하나를 두 서버가 넘겨받는 방식도 됩니다. 서버는 요청이 도착한 주소에서 답하므로(`IP_PKTINFO`) 두 번째 주소로 받은 요청에도 그 주소로 답합니다.
+
+### 서버 키 바꾸기
+
+서버 키가 샜다고 의심되거나 정해 둔 주기가 되면, 공개키 기기(`p256:`)를 다시 등록하지 않고 서버 키를 바꿉니다 ([ADR 0013](docs/decisions/0013-server-key-rotation.md)). 공유 키 기기(64 hex)는 서버 키와 상관이 없어 그대로입니다.
+
+```sh
+sudo ztgate serverkey begin           # 다음 키를 만들고 서버가 기기들에 알리기 시작한다
+sudo ztgate serverkey                 # 옮긴 기기와 아직 옮기지 않은 기기
+sudo ztgate serverkey finish          # 키를 바꾸고 서버를 다시 띄운다
+sudo rm /etc/ztgate/server.key.old    # 기기들이 다시 붙은 뒤
+```
+
+- `begin` 은 `/etc/ztgate/server.key.next` 를 만들고 서버에 다시 읽게 합니다. 서버는 v12 세션의 keepalive 에 다음 공개키를 싣고, 클라이언트는 새 고정 키 쌍을 만들어 저장한 뒤 그 공개키를 `ROTATE` 로 올립니다 (Windows 는 TPM 이 있으면 TPM 안에). 서버는 받은 공개키를 `devices.conf.next` 에 적고 다음 keepalive 로 적었다고 알립니다. 붙어 있는 기기는 10초 안에, 꺼져 있던 기기는 다음에 붙을 때 옮깁니다. 세션은 끊기지 않습니다.
+- `finish` 는 서버를 멈추고 `server.key` 를 `server.key.old` 로, 다음 키를 `server.key` 로 바꾸고, 옮긴 기기의 새 공개키를 기기 목록에 적은 뒤 서버를 띄웁니다. 모든 세션이 한 번 다시 핸드셰이크하고, 옮긴 기기는 새 신원으로 붙습니다. 옮기지 않은 기기는 다시 등록해야 하므로, 옮기지 않은 커넥터가 있으면 `--force` 없이는 끝내지 않습니다. 도중에 끊겨도 다시 부르면 마저 합니다 (서버는 뜰 때 기록으로 공개키를 덮습니다).
+- `abort` 는 끝내기 전이면 다음 키와 기록을 지웁니다. 기기가 만든 다음 신원은 쓰이지 않고 남았다가 다음 회전에서 갈아 치워집니다.
+- 옮기지 않는 기기: v11 이하 클라이언트, 등록 때 서버 공개키를 받지 않은 기기(손으로 올린 기기), 회전하는 동안 한 번도 붙지 않은 기기. `ztgate serverkey` 의 목록이 비었거나 다시 등록해도 될 기기만 남았을 때 끝냅니다.
+- 회전은 주 서버에서만 합니다. 부 서버는 다음 키를 알리지 않아, 부 서버에 붙은 기기는 주 서버에 붙을 때 옮깁니다. 끝내면 `ztgate-sync` 가 새 서버 키와 기기 목록을 부 서버에 보내고 다시 띄웁니다.
+- MCP 로는 `serverkey_rotate_status`, `serverkey_rotate_begin`, `serverkey_rotate_finish`(`force`), `serverkey_rotate_abort` 입니다. 감사 로그에 기기마다 `rotate` 사건이 남습니다 (`recorded`, 다른 공개키를 다시 올리면 `conflict`).
 
 ### 업그레이드
 
@@ -753,7 +771,7 @@ OS별로 갈라지는 것은 알고리즘 호출뿐이고, 양쪽 `selftest`가 
 | `REQ_HANDSHAKE` | 1 | 0 (80B). `CHALLENGE` 만큼 채워 출발지를 위조한 요청으로 남에게 더 큰 답을 보내게 할 수 없다 |
 | `RES_HANDSHAKE` | 2 | 세션 번호(헤더) + 서버의 일회용 공개키 (64B) + 암호화된 터널 설정 + tag |
 | `DATA` | 3 | 세션 패킷. 암호문 = inner IPv4 패킷 |
-| `KEEPALIVE` | 4 | 세션 패킷. C→S: 포스처 (8B) / S→C: 지금의 터널 설정 |
+| `KEEPALIVE` | 4 | 세션 패킷. C→S: 포스처 (8B) / S→C: 지금의 터널 설정. v12 세션에는 그 앞에 서버 키 회전의 상태가 붙는다: `rot(1)`, 회전 중이면 다음 서버 공개키(64)와 이 기기에 대해 기록한 공개키의 SHA-256(32, 없으면 0) |
 | `CHALLENGE` | 5 | nonce (16B) + 서버 공개키 (64B) |
 | `AUTH` | 6 | 클라이언트의 일회용 공개키 (64B) + nonce (16B) + 감싼 (기기 ID + 포스처) (24B) + tag (16B) + mac (32B) |
 | `DENY` | 7 | 핸드셰이크 중: 사유 (1B) + mac (32B) / 세션 중: 세션 패킷, 암호문 = 사유 |
@@ -762,6 +780,7 @@ OS별로 갈라지는 것은 알고리즘 호출뿐이고, 양쪽 `selftest`가 
 | `DISCONNECT` | 10 | 세션 패킷. 사유 (1B): 1 클라이언트가 끝남 / 2 서버가 끝남 / 3 세션 키의 수명이 다함 (v9 세션, 또는 v10 세션이 60초 안에 키를 바꾸지 못함). 받은 쪽은 그 세션을 바로 닫는다 (클라이언트는 바로 다시 핸드셰이크한다). 답은 없다 |
 | `VERSION` | 11 | 서버가 받지 않는 버전의 `REQ_HANDSHAKE` 에: 받는 가장 낮은 버전 (1B) + 가장 높은 버전 (1B). 헤더의 버전은 서버의 것이고, 이 모양은 버전이 올라가도 그대로다 ([ADR 0012](docs/decisions/0012-version-compat.md)) |
 | `REKEY` | 12 | 세션 패킷, S→C, 본문 없음 (v10). 세션 키의 수명이 다했다. 클라이언트는 세션을 그대로 쓰면서 `REQ` 부터 다시 핸드셰이크하고, 서버는 같은 자리에 새 세션 번호와 키를 연다. 옛 키는 새 세션이 확인된 뒤 10초 동안 받기만 한다 ([ADR 0015](docs/decisions/0015-overlapping-rekey.md)) |
+| `ROTATE` | 13 | 세션 패킷, C→S, 기기의 다음 고정 공개키 (64B, v12). 서버 키 회전 중에만 받는다. 서버는 기록하고 바로 `KEEPALIVE` 로 답한다. 같은 기기가 다른 공개키를 다시 올리면 기록하지 않는다 ([ADR 0013](docs/decisions/0013-server-key-rotation.md)) |
 
 ### 세션 키
 
@@ -1061,8 +1080,9 @@ sendto(buf, n + 32)     └─────────────────�
 ### 보안
 
 - **암호 프로토콜은 외부 검토를 받은 적이 없습니다.** 알고리즘은 OpenSSL과 CNG의 것이고 조립하는 방식(사전 공유 키 + 일회용 ECDH + HKDF + AEAD)도 널리 쓰이는 구조이지만, 이 조립을 다른 사람이 분석한 적은 없습니다. 테스트가 보여 주는 것은 "의도한 대로 동작한다"까지입니다.
-- **서버 키 파일이 서버의 비밀입니다.** 등록 코드로 올라온 기기는 목록에 공개키만 있지만, 서버 키(`server.key`)를 가진 쪽은 그 공개키와 ECDH 해 모든 공개키 기기의 키를 뽑을 수 있습니다 (서명 대신 고정 키의 ECDH 로 인증하는 방식의 성질이고, Noise 의 KK 와 같다). 서버 키는 파일 권한(600)에 기대고, 바꾸면 그 기기들이 다시 등록해야 합니다. 관리자가 손으로 올린 공유 키 기기(64 hex)는 지금처럼 목록에 키가 있습니다. 기기 쪽의 키는 Linux 는 파일(600)에 있습니다. Windows 는 TPM 이 있으면 고정 비밀키를 TPM 안에 두고(꺼낼 수 없음) 기기 키를 연결할 때마다 TPM 으로 뽑으며, TPM 이 없으면 뽑은 기기 키를 DPAPI 로 감싸 둡니다.
-- **손으로 올린 기기의 ID 는 엿보는 쪽에게서만 숨겨집니다.** 등록 코드로 올라간 기기는 그때 받은 서버 공개키를 기억해 다른 공개키에는 답하지 않지만(Linux 는 신원 파일의 세 번째 칸, Windows 는 레지스트리의 `server_pub`), 손으로 올린 기기와 v9 이전에 등록한 기기는 `CHALLENGE` 의 공개키를 그대로 씁니다. 경로 위에서 그 공개키를 바꿔 끼우는 공격자는 ID 를 볼 수 있습니다. 서버 키를 바꾸면 고정한 기기는 다시 등록해야 합니다 (공개키 기기는 원래 그렇습니다).
+- **서버 키 파일이 서버의 비밀입니다.** 등록 코드로 올라온 기기는 목록에 공개키만 있지만, 서버 키(`server.key`)를 가진 쪽은 그 공개키와 ECDH 해 모든 공개키 기기의 키를 뽑을 수 있습니다 (서명 대신 고정 키의 ECDH 로 인증하는 방식의 성질이고, Noise 의 KK 와 같다). 서버 키는 파일 권한(600)에 기대고, 기기를 다시 등록하지 않고 바꿀 수 있습니다 ([서버 키 바꾸기](#서버-키-바꾸기)). 관리자가 손으로 올린 공유 키 기기(64 hex)는 지금처럼 목록에 키가 있습니다. 기기 쪽의 키는 Linux 는 파일(600)에 있습니다. Windows 는 TPM 이 있으면 고정 비밀키를 TPM 안에 두고(꺼낼 수 없음) 기기 키를 연결할 때마다 TPM 으로 뽑으며, TPM 이 없으면 뽑은 기기 키를 DPAPI 로 감싸 둡니다.
+- **손으로 올린 기기의 ID 는 엿보는 쪽에게서만 숨겨집니다.** 등록 코드로 올라간 기기는 그때 받은 서버 공개키를 기억해 다른 공개키에는 답하지 않지만(Linux 는 신원 파일의 세 번째 칸, Windows 는 레지스트리의 `server_pub`), 손으로 올린 기기와 v9 이전에 등록한 기기는 `CHALLENGE` 의 공개키를 그대로 씁니다. 경로 위에서 그 공개키를 바꿔 끼우는 공격자는 ID 를 볼 수 있습니다. 서버 키를 회전하면 고정한 서버 공개키도 함께 옮겨 갑니다.
+- **서버 키 회전은 붙는 기기만 옮깁니다.** 회전하는 동안 한 번도 붙지 않은 기기, v11 이하 클라이언트, 서버 공개키를 고정하지 않은 기기는 끝낸 뒤 다시 등록해야 합니다. 예전 키에 유예 기간은 없습니다: 끝내면 서버는 예전 키로 답하지 않습니다. 회전은 주 서버에서만 하고, Windows 클라이언트의 회전은 실기에서 확인하지 않았습니다 (Linux 는 e2e 14절).
 - **포스처는 자기 보고입니다.** Linux 에서는 커널 버전, nftables, `/` 의 dm-crypt 만 봅니다. iptables-legacy 로 건 규칙은 보지 못하고, 백신 칸은 수집하지 않습니다.
 - **사용자 토큰을 기기에 묶는 것(DPoP)은 IdP 가 해 줘야 하고, 기본으로는 묶이지 않은 토큰도 받습니다** (`dpop required` 로 막을 수 있습니다). 서버는 IdP에 묻지 않으므로 IdP에서 막은 사용자도 토큰의 `exp`까지는 쓰입니다. JWKS 는 서버가 받지 않고 `ztgate_jwks.py`(타이머, 15분)가 받아 줍니다. IdP 가 새 키를 묶음에 미리 올리지 않고 바로 쓰기 시작하면 다음 갱신까지 그 키의 토큰은 거절됩니다.
 - **세션 키를 바꿀 때 v9 클라이언트는 끊깁니다.** 세션이 열린 지 1시간(`-L`, `server.env` 의 `SESSION_LIFETIME`)이 지나거나 한 방향의 패킷이 2^36개에 닿으면, 서버는 v10 세션에 `REKEY` 를 보내 세션을 둔 채 새 키로 옮기게 합니다 ([ADR 0015](docs/decisions/0015-overlapping-rekey.md)). `tools/loadgen/rekey.sh` 로 5초마다 키를 바꾸며 ping 을 초당 100개씩 30초 보내면 v10 은 하나도 잃지 않습니다 (v9 방식은 교체마다 하나씩, 실제 망에서는 왕복 두 번만큼 잃습니다). v9 클라이언트에게는 예전처럼 `DISCONNECT`(사유 3)를 보내고 끊습니다. v10 클라이언트도 60초 안에 새 세션을 열지 못하면 같게 끊깁니다. 서버가 세션을 내리지 못해도 2^40개에서 양쪽이 그 키로 더는 감싸거나 풀지 않습니다.
@@ -1280,12 +1300,12 @@ ztgate/
 - [x] **앱 커넥터.** 내부망 안에서 서버로 밖으로만 세션을 열고, 서버가 ACL 뒤에 그 대역의 패킷을 커넥터로 보낸다
 - [x] **상용화 1단계.** 서버를 `ztgate` 계정으로 돌리기, AUTH 속도 제한, 하드닝 빌드, 콘솔의 관리자 계정과 TOTP, 관리 작업의 감사, 백업, 퍼저와 새니타이저와 CodeQL
 - [x] **상용화 2단계.** Windows 의 서버 DNS 이름, 초대 링크, 버전이 다른 클라이언트에게 받는 범위 알리기, 서버 두 대의 설정 동기화, 운영자와 사용자 안내서
+- [x] **서버 키 회전.** 공개키 기기를 다시 등록하지 않고 서버 키를 바꾼다 (프로토콜 v12, `ztgate serverkey`)
 
 </details>
 
 ### 다음 단계
 
-- 서버 키를 기기 재등록 없이 바꾸기. 설계는 [ADR 0013](docs/decisions/0013-server-key-rotation.md)에 제안으로 있고, Linux 클라이언트(커넥터)를 함께 고칠지 정해야 시작한다
 - XDP 기반 빠른 경로. 헤더가 깨졌거나 모르는 세션 번호인 패킷을 커널 앞단에서 버린다
 
 ## AI 사용 내역
@@ -1361,6 +1381,7 @@ ztgate/
 | 로그 등급과 속도 제한: `server.c` 의 `log_ok` / `-v`, `bench.sh` 의 quiet 모드, 시험. 쿠키보다 로그를 먼저 막는 판단(비싼 일은 HMAC 뒤에만 한다)은 AI가 제안 |
 | 서버와 관리 도구 사이의 잠금: `enroll.c` 의 `config_lock` / `enroll_file_drop` 과 잠근 뒤의 겹침 검사, `ctl.cjs` 의 `withConfigLock`(flock(1)), 시험 |
 | 상용화 1단계: 파서 퍼저(`test/fuzz/`), CI 의 ASan / UBSan 과 CodeQL, `udp_in` 의 잠금 밖 처리와 `auth_rate_ok`, 하드닝 빌드와 `tools/check_hardening.sh`, Windows 의 CFG / CET / 정적 런타임, `ztgate` 계정으로 돌리기(`packaging/ztgate-user.sh`, ADR 0011), 콘솔의 계정 / 역할 / TOTP / 기기 편집, `ztgate_ctl` 의 `admin` 감사, `ztgate-backup`, `VERSION` 과 `check_version.sh`, 서명 단계, LICENSE 와 고지 문서. 무엇이 상용 판매를 막는지는 여러 AI 가 나눠 검토하고 사용자가 고친 순서를 승인 |
-| 상용화 2단계: Windows 의 서버 DNS 이름(`tunnel_resolve_servers`, IPC v7), 초대 링크(`core/invite.h`, `PUBLIC_ADDRESS`, MSI 의 `ztgate:`), `VERSION` 메시지와 `PROTOCOL_VERSION_MIN`(ADR 0012), `tools/sync/ztgate-sync`, `docs/guide/`. 서버 키 회전(ADR 0013)은 AI 가 설계하고 다른 AI 가 적대적으로 검토해 첫 안을 버렸으며, 구현은 사용자의 결정을 기다린다 |
+| 상용화 2단계: Windows 의 서버 DNS 이름(`tunnel_resolve_servers`, IPC v7), 초대 링크(`core/invite.h`, `PUBLIC_ADDRESS`, MSI 의 `ztgate:`), `VERSION` 메시지와 `PROTOCOL_VERSION_MIN`(ADR 0012), `tools/sync/ztgate-sync`, `docs/guide/`. 서버 키 회전(ADR 0013)은 AI 가 설계하고 다른 AI 가 적대적으로 검토해 첫 안을 버렸다 |
+| 서버 키 회전 (프로토콜 v12): 서버의 `rotate.c` 와 `serverkey_next_load`, `rot_encode` / `rot_decode`, Linux 신원 파일의 `next` 줄, Windows 레지스트리의 `next_*` 와 `device_promote`, `ztgate_ctl` 의 `serverkey_rotate_*`, `ztgate serverkey`, `auth_check` 의 회전 시험, e2e 14절. 남은 결정(커넥터 처리, 유예 없음)은 사용자가 내리고 구현은 AI |
 
 </details>
