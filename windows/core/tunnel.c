@@ -1373,7 +1373,7 @@ static int accept_hs_response(tunnel_t *t, handshake_t *hs, uint8_t *res, int le
 
 	/* 여기부터는 서버가 보낸 것이 맞다. 그래도 쓸 수 없는 설정이면 세션을 열지 않는다 —
 	 * 주소 없이 열린 터널은 아무 데도 닿지 않는데 화면에는 "연결됨"으로 보인다. */
-	if (net_config_decode(res + RES_HS_HEAD_LEN, (size_t)cfg_len, &cfg) < 0 || !netcfg_usable(&cfg)) {
+	if (net_config_decode(res + RES_HS_HEAD_LEN, (size_t)cfg_len, &cfg, PROTOCOL_VERSION) < 0 || !netcfg_usable(&cfg)) {
 		tlog(t, "[HS] the server sent a tunnel configuration this client cannot use");
 		goto out;
 	}
@@ -2149,7 +2149,7 @@ static void netcfg_refresh(tunnel_t *t, const uint8_t *body, int len, tunnel_pac
 {
 	net_config_t cfg;
 
-	if (net_config_decode(body, (size_t)len, &cfg) < 0 || !netcfg_usable(&cfg)) {
+	if (net_config_decode(body, (size_t)len, &cfg, PROTOCOL_VERSION) < 0 || !netcfg_usable(&cfg)) {
 		tlog(t, "[cfg] unusable tunnel configuration in keepalive, kept the current one");
 		return;
 	}

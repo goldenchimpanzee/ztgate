@@ -1,3 +1,4 @@
+#include <stdio.h>
 #include <string.h>
 
 #ifdef _WIN32
@@ -135,9 +136,61 @@ int net_domain_ok(const char *name)
 	return 1;
 }
 
-int net_config_encode(unsigned char *buf, size_t cap, const net_config_t *c)
+/* IPv6 대역: prefix 밖의 비트가 없어야 한다 (prefix_ok 와 같은 이유). */
+static int prefix6_ok(const uint8_t *addr, uint8_t prefix_len)
+{
+	int i;
+
+	if (prefix_len > 128) {
+		return 0;
+	}
+	for (i = prefix_len; i < 128; i++) {
+		if (addr[i / 8] & (0x80 >> (i % 8))) {
+			return 0;
+		}
+	}
+
+	return 1;
+}
+
+static int zero16(const uint8_t *a)
+{
+	static const uint8_t z[16] = { 0 };
+
+	return memcmp(a, z, 16) == 0;
+}
+
+/* IPv6 부분의 값이 맞는가. prefix6_len 0 은 "IPv6 없음" 이고 그때는 나머지도 모두 0 이어야
+ * 한다 — 주소 없이 경로만 있는 설정은 클라이언트가 걸 수 없다. */
+static int v6_ok(const net_config_t *c)
+{
+	int i;
+
+	if (c->prefix6_len == 0) {
+		return zero16(c->tun_ip6) && c->n_routes6 == 0 && c->n_dns6 == 0;
+	}
+	if (c->prefix6_len > 128 || zero16(c->tun_ip6) ||
+			c->n_routes6 > NET_MAX_ROUTES6 || c->n_dns6 > NET_MAX_DNS) {
+		return 0;
+	}
+	for (i = 0; i < c->n_routes6; i++) {
+		if (!prefix6_ok(c->routes6[i].addr, c->routes6[i].prefix_len)) {
+			return 0;
+		}
+	}
+
+	return 1;
+}
+
+static int has_v6(const net_config_t *c)
+{
+	return c->prefix6_len != 0 || !zero16(c->tun_ip6) || c->n_routes6 != 0 || c->n_dns6 != 0;
+}
+
+int net_config_encode(unsigned char *buf, size_t cap, const net_config_t *c, int version)
 {
 	uint16_t mtu = htons(c->mtu);
+	const int v6 = version >= PROTOCOL_VERSION_IPV6;
 	size_t len = NET_CONFIG_HEAD_LEN + (size_t)c->n_routes * NET_ROUTE_LEN +
 		NET_DNS_HEAD_LEN + (size_t)c->n_dns * 4;
 	unsigned char *p = buf;
@@ -148,11 +201,19 @@ int net_config_encode(unsigned char *buf, size_t cap, const net_config_t *c)
 			c->n_dns > NET_MAX_DNS || c->n_domains > NET_MAX_DOMAINS) {
 		return -1;
 	}
+	/* IPv6 를 받을 수 없는 버전에 IPv6 값을 주면 조용히 떼지 않고 실패한다. 서버가 그 기기에
+	 * 무엇을 내줬다고 믿는지와 기기가 받은 것이 어긋나지 않게 한다. */
+	if (v6 ? !v6_ok(c) : has_v6(c)) {
+		return -1;
+	}
 	for (i = 0; i < c->n_domains; i++) {
 		if (!net_domain_ok(c->domains[i])) {
 			return -1;
 		}
 		len += 1 + strlen(c->domains[i]);
+	}
+	if (v6) {
+		len += NET_V6_HEAD_LEN + (size_t)c->n_routes6 * NET_ROUTE6_LEN + (size_t)c->n_dns6 * 16;
 	}
 	if (cap < len) {
 		return -1;
@@ -187,10 +248,27 @@ int net_config_encode(unsigned char *buf, size_t cap, const net_config_t *c)
 		p += 1 + nl;
 	}
 
+	if (v6) {
+		memcpy(p, c->tun_ip6, 16);
+		p[16] = c->prefix6_len;
+		p[17] = c->n_routes6;
+		p[18] = c->n_dns6;
+		p += NET_V6_HEAD_LEN;
+		for (i = 0; i < c->n_routes6; i++) {
+			memcpy(p, c->routes6[i].addr, 16);
+			p[16] = c->routes6[i].prefix_len;
+			p += NET_ROUTE6_LEN;
+		}
+		for (i = 0; i < c->n_dns6; i++) {
+			memcpy(p, c->dns6[i], 16);
+			p += 16;
+		}
+	}
+
 	return (int)len;
 }
 
-int net_config_decode(const unsigned char *buf, size_t len, net_config_t *c)
+int net_config_decode(const unsigned char *buf, size_t len, net_config_t *c, int version)
 {
 	const unsigned char *p = buf;
 	const unsigned char *end;
@@ -249,6 +327,33 @@ int net_config_decode(const unsigned char *buf, size_t len, net_config_t *c)
 		p += 1 + p[0];
 	}
 
+	if (version >= PROTOCOL_VERSION_IPV6) {
+		if ((size_t)(end - p) < NET_V6_HEAD_LEN) {
+			return -1;
+		}
+		memcpy(c->tun_ip6, p, 16);
+		c->prefix6_len = p[16];
+		c->n_routes6 = p[17];
+		c->n_dns6 = p[18];
+		p += NET_V6_HEAD_LEN;
+		if (c->n_routes6 > NET_MAX_ROUTES6 || c->n_dns6 > NET_MAX_DNS ||
+				(size_t)(end - p) < (size_t)c->n_routes6 * NET_ROUTE6_LEN + (size_t)c->n_dns6 * 16) {
+			return -1;
+		}
+		for (i = 0; i < c->n_routes6; i++) {
+			memcpy(c->routes6[i].addr, p, 16);
+			c->routes6[i].prefix_len = p[16];
+			p += NET_ROUTE6_LEN;
+		}
+		for (i = 0; i < c->n_dns6; i++) {
+			memcpy(c->dns6[i], p, 16);
+			p += 16;
+		}
+		if (!v6_ok(c)) {
+			return -1;
+		}
+	}
+
 	return p == end ? 0 : -1;
 }
 
@@ -264,6 +369,22 @@ int net_config_equal(const net_config_t *a, const net_config_t *b)
 	for (i = 0; i < a->n_routes; i++) {
 		if (a->routes[i].addr != b->routes[i].addr ||
 				a->routes[i].prefix_len != b->routes[i].prefix_len) {
+			return 0;
+		}
+	}
+
+	if (memcmp(a->tun_ip6, b->tun_ip6, 16) != 0 || a->prefix6_len != b->prefix6_len ||
+			a->n_routes6 != b->n_routes6 || a->n_dns6 != b->n_dns6) {
+		return 0;
+	}
+	for (i = 0; i < a->n_routes6; i++) {
+		if (memcmp(a->routes6[i].addr, b->routes6[i].addr, 16) != 0 ||
+				a->routes6[i].prefix_len != b->routes6[i].prefix_len) {
+			return 0;
+		}
+	}
+	for (i = 0; i < a->n_dns6; i++) {
+		if (memcmp(a->dns6[i], b->dns6[i], 16) != 0) {
 			return 0;
 		}
 	}
@@ -290,4 +411,91 @@ int net_dns_equal(const net_config_t *a, const net_config_t *b)
 	}
 
 	return 1;
+}
+
+/* ---- selftest ---------------------------------------------------------------- */
+
+static int cst(const char *name, int ok)
+{
+	printf("%-28s %s\n", name, ok ? "ok" : "FAIL");
+	return !ok;
+}
+
+/* fd00:1::/64 의 ::3, 경로 fd00:20::/48, DNS fd00:1::53 */
+static void v6_sample(net_config_t *c)
+{
+	memset(c->tun_ip6, 0, 16);
+	c->tun_ip6[0] = 0xfd; c->tun_ip6[3] = 1; c->tun_ip6[15] = 3;
+	c->prefix6_len = 64;
+	c->n_routes6 = 1;
+	memset(c->routes6[0].addr, 0, 16);
+	c->routes6[0].addr[0] = 0xfd; c->routes6[0].addr[3] = 0x20;
+	c->routes6[0].prefix_len = 48;
+	c->n_dns6 = 1;
+	memset(c->dns6[0], 0, 16);
+	c->dns6[0][0] = 0xfd; c->dns6[0][3] = 1; c->dns6[0][15] = 0x53;
+}
+
+int net_config_selftest(void)
+{
+	unsigned char b[NET_CONFIG_MAX_LEN];
+	net_config_t c, d;
+	int failed = 0, n10, n11, n, i;
+
+	memset(&c, 0, sizeof(c));
+	c.tun_ip = htonl(0x0a000003);
+	c.prefix_len = 24;
+	c.mtu = 1400;
+	c.n_routes = 1;
+	c.routes[0].addr = htonl(0x0a140000);
+	c.routes[0].prefix_len = 16;
+
+	n10 = net_config_encode(b, sizeof(b), &c, 10);
+	failed |= cst("cfg: v10 encode", n10 == NET_CONFIG_HEAD_LEN + NET_ROUTE_LEN + NET_DNS_HEAD_LEN);
+	failed |= cst("cfg: v10 decode", net_config_decode(b, (size_t)n10, &d, 10) == 0 && net_config_equal(&c, &d));
+	failed |= cst("cfg: v10 shape read as v11", net_config_decode(b, (size_t)n10, &d, 11) == -1);
+
+	n11 = net_config_encode(b, sizeof(b), &c, 11);
+	failed |= cst("cfg: v11 without ipv6", n11 == n10 + NET_V6_HEAD_LEN);
+	failed |= cst("cfg: v11 decode, no ipv6", net_config_decode(b, (size_t)n11, &d, 11) == 0 &&
+			net_config_equal(&c, &d) && d.prefix6_len == 0);
+	failed |= cst("cfg: v11 shape read as v10", net_config_decode(b, (size_t)n11, &d, 10) == -1);
+
+	v6_sample(&c);
+	failed |= cst("cfg: ipv6 to a v10 session", net_config_encode(b, sizeof(b), &c, 10) == -1);
+	n = net_config_encode(b, sizeof(b), &c, 11);
+	failed |= cst("cfg: v11 with ipv6", n == n11 + NET_ROUTE6_LEN + 16);
+	failed |= cst("cfg: v11 round trip", net_config_decode(b, (size_t)n, &d, 11) == 0 && net_config_equal(&c, &d));
+	failed |= cst("cfg: trailing byte", net_config_decode(b, (size_t)n + 1, &d, 11) == -1);
+	failed |= cst("cfg: one byte short", net_config_decode(b, (size_t)n - 1, &d, 11) == -1);
+
+	d = c;
+	d.routes6[0].addr[15] = 1;	/* fd00:20::1/48 */
+	failed |= cst("cfg: ipv6 route host bits", net_config_encode(b, sizeof(b), &d, 11) == -1);
+	d = c;
+	d.prefix6_len = 0;	/* 주소와 경로는 있는데 "없음" */
+	failed |= cst("cfg: ipv6 off but values", net_config_encode(b, sizeof(b), &d, 11) == -1);
+	d = c;
+	d.prefix6_len = 129;
+	failed |= cst("cfg: ipv6 prefix > 128", net_config_encode(b, sizeof(b), &d, 11) == -1);
+
+	/* 경로 한도: 16개는 되고, 개수 바이트를 17로 고친 것은 읽지 않는다. 가장 큰 설정이
+	 * 정한 크기 안에 든다. */
+	d = c;
+	d.n_routes6 = NET_MAX_ROUTES6;
+	for (i = 0; i < NET_MAX_ROUTES6; i++) {
+		memset(d.routes6[i].addr, 0, 16);
+		d.routes6[i].addr[0] = 0xfd;
+		d.routes6[i].addr[1] = (uint8_t)i;
+		d.routes6[i].prefix_len = 16;
+	}
+	n = net_config_encode(b, sizeof(b), &d, 11);
+	failed |= cst("cfg: 16 ipv6 routes", n > 0 && net_config_decode(b, (size_t)n, &c, 11) == 0 &&
+			net_config_equal(&c, &d));
+	b[n - NET_MAX_ROUTES6 * NET_ROUTE6_LEN - 16 - 2] = NET_MAX_ROUTES6 + 1;
+	failed |= cst("cfg: 17 ipv6 routes", net_config_decode(b, (size_t)n, &c, 11) == -1);
+	d.n_routes6 = NET_MAX_ROUTES6 + 1;
+	failed |= cst("cfg: encode 17 ipv6 routes", net_config_encode(b, sizeof(b), &d, 11) == -1);
+
+	return failed;
 }

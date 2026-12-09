@@ -234,7 +234,7 @@ static void netcfg_refresh(client_t *c, const uint8_t *body, int len)
 {
 	net_config_t cfg;
 
-	if (net_config_decode(body, (size_t)len, &cfg) < 0 || !netcfg_usable(&cfg)) {
+	if (net_config_decode(body, (size_t)len, &cfg, PROTOCOL_VERSION) < 0 || !netcfg_usable(&cfg)) {
 		printf("[cfg] unusable tunnel configuration in keepalive, kept the current one\n");
 		return;
 	}

@@ -289,7 +289,7 @@ static int accept_response(vpn_session_t *s, session_hs_t *hs, const uint8_t key
 		goto out;
 	}
 
-	if (net_config_decode(res + RES_HS_HEAD_LEN, (size_t)cfg_len, &cfg) < 0) {
+	if (net_config_decode(res + RES_HS_HEAD_LEN, (size_t)cfg_len, &cfg, PROTOCOL_VERSION) < 0) {
 		fprintf(stderr, "[HS] the server sent a tunnel configuration this client cannot read\n");
 		goto out;
 	}

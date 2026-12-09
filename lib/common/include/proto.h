@@ -22,6 +22,7 @@ extern "C" {
  * DISCONNECT(REKEY) 를 보낸다. */
 #define PROTOCOL_VERSION_MIN 9
 #define PROTOCOL_VERSION_REKEY 10	/* REKEY 를 알아듣는 가장 낮은 버전 */
+#define PROTOCOL_VERSION_IPV6 11	/* net_config 에 IPv6 부분이 붙는 가장 낮은 버전 */
 
 #define TUN_MTU		1400
 #define BUF_SIZE	2048
@@ -385,10 +386,25 @@ int posture_decode(const unsigned char *buf, size_t len, struct posture_report *
 #define NET_MAX_DOMAINS	4
 #define NET_DOMAIN_MAX	100	/* 이름 하나의 글자 수 (NUL 빼고) */
 
+/* v11 은 위의 끝에 IPv6 부분을 붙인다 (docs/decisions/0018-ipv6-in-tunnel.md):
+ *
+ *   tun_ip6(16) | prefix6_len(1) | n_routes6(1) | n_dns6(1)
+ *   | n_routes6 x ( addr(16) | prefix_len(1) ) | n_dns6 x addr(16)
+ *
+ * 서버가 IPv6 를 내주지 않으면 주소와 개수가 모두 0 인 19바이트다 (prefix6_len 0 이 "없음").
+ * v10 세션에는 붙이지 않는다. 경로는 16개까지 — 가장 큰 수락 한 통이 IPv6 바깥 연결의
+ * 최소 MTU(1280) 안에 들게 한다. */
+#define NET_MAX_ROUTES6	16
+
 typedef struct net_route {
 	uint32_t addr;		/* 대역의 주소 */
 	uint8_t prefix_len;
 } net_route_t;
+
+typedef struct net_route6 {
+	uint8_t addr[16];	/* 대역의 주소, 네트워크 바이트 순서 */
+	uint8_t prefix_len;
+} net_route6_t;
 
 typedef struct net_config {
 	uint32_t tun_ip;	/* 이 기기의 터널 주소 */
@@ -401,22 +417,37 @@ typedef struct net_config {
 	uint8_t n_domains;
 	uint32_t dns[NET_MAX_DNS];		/* 내부 DNS 서버 */
 	char domains[NET_MAX_DOMAINS][NET_DOMAIN_MAX + 1];	/* 그 DNS 에 물을 이름. 소문자, 앞뒤 점 없음 */
+
+	/* v11. prefix6_len 이 0 이면 IPv6 가 없고 나머지도 모두 0 이다. */
+	uint8_t tun_ip6[16];	/* 이 기기의 IPv6 터널 주소 */
+	uint8_t prefix6_len;	/* IPv6 터널 대역의 prefix */
+	uint8_t n_routes6;
+	uint8_t n_dns6;
+	net_route6_t routes6[NET_MAX_ROUTES6];
+	uint8_t dns6[NET_MAX_DNS][16];
 } net_config_t;
 
 #define NET_CONFIG_HEAD_LEN	8
 #define NET_ROUTE_LEN		5
 #define NET_DNS_HEAD_LEN	2
+#define NET_V6_HEAD_LEN		19
+#define NET_ROUTE6_LEN		17
 #define NET_CONFIG_MAX_LEN	(NET_CONFIG_HEAD_LEN + NET_MAX_ROUTES * NET_ROUTE_LEN + NET_DNS_HEAD_LEN + \
-				 NET_MAX_DNS * 4 + NET_MAX_DOMAINS * (1 + NET_DOMAIN_MAX))
+				 NET_MAX_DNS * 4 + NET_MAX_DOMAINS * (1 + NET_DOMAIN_MAX) + \
+				 NET_V6_HEAD_LEN + NET_MAX_ROUTES6 * NET_ROUTE6_LEN + NET_MAX_DNS * 16)
 
-/* 쓴 길이를 돌려준다. 자리가 모자라거나 값이 범위를 벗어나면 -1. */
-int net_config_encode(unsigned char *buf, size_t cap, const net_config_t *c);
+/* 쓴 길이를 돌려준다. version 이 PROTOCOL_VERSION_IPV6 아래면 IPv6 부분을 쓰지 않고, 그때
+ * IPv6 값이 있으면 -1 이다 (그 버전은 받을 수 없다). 자리가 모자라거나 값이 범위를 벗어나도 -1. */
+int net_config_encode(unsigned char *buf, size_t cap, const net_config_t *c, int version);
 
-/* len 은 설정 하나의 길이와 정확히 같아야 한다. 맞지 않거나 값이 범위를 벗어나면 -1. */
-int net_config_decode(const unsigned char *buf, size_t len, net_config_t *c);
+/* len 은 그 버전의 설정 하나의 길이와 정확히 같아야 한다. 맞지 않거나 값이 범위를 벗어나면 -1. */
+int net_config_decode(const unsigned char *buf, size_t len, net_config_t *c, int version);
 
 /* 내용이 같으면 1. 구조체의 빈 자리는 보지 않는다. */
 int net_config_equal(const net_config_t *a, const net_config_t *b);
+
+/* encode / decode 의 자체 시험. 실패한 수를 돌려준다 (0 이면 통과). */
+int net_config_selftest(void);
 
 /* DNS 부분(dns, domains)만 같으면 1. 클라이언트가 DNS 설정을 다시 걸지 볼 때 쓴다. */
 int net_dns_equal(const net_config_t *a, const net_config_t *b);

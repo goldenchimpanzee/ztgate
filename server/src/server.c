@@ -864,7 +864,7 @@ static int open_session(peer_t *peer, const device_t *dev, const uint8_t *auth, 
 		printf("[HS] %s: %d allow rules not pushed as routes (at most %d per device)\n",
 				ip_str(dev->tun_ip, ib), dropped, NET_MAX_ROUTES);
 	}
-	cfg_len = net_config_encode(res + RES_HS_HEAD_LEN, cap - RES_HS_MIN_LEN, &cfg);
+	cfg_len = net_config_encode(res + RES_HS_HEAD_LEN, cap - RES_HS_MIN_LEN, &cfg, peer->version);
 	if (cfg_len < 0) {
 		return -1;
 	}
@@ -1135,7 +1135,7 @@ static void send_keepalive(int32_t sock, peer_t *peer, const device_t *dev)
 	int n;
 
 	net_config_for(dev, &cfg);
-	n = net_config_encode(packet + PKT_HDR_LEN, sizeof(packet) - PKT_OVERHEAD, &cfg);
+	n = net_config_encode(packet + PKT_HDR_LEN, sizeof(packet) - PKT_OVERHEAD, &cfg, peer->version);
 	if (n < 0) {
 		return;
 	}
@@ -1918,7 +1918,7 @@ int main(int argc, char *argv[])
 	/* 서버를 띄우지 않고 암호 도구만 확인한다. Windows 클라이언트의
 	 * `vpn_client selftest` 와 같은 벡터를 쓴다. */
 	if (argc == 2 && strcmp(argv[1], "selftest") == 0) {
-		return crypt_selftest() | ip_selftest();
+		return crypt_selftest() | ip_selftest() | net_config_selftest();
 	}
 
 	/* 서버를 띄우지 않고 토큰 하나를 IdP 설정에 대 본다. IdP 를 새로 붙일 때 "이 IdP 가

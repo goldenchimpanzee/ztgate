@@ -104,7 +104,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 		posture_decode(in, n, &p);
 		break;
 	case 3:
-		net_config_decode(in, n, &c);
+		net_config_decode(in, n, &c, PROTOCOL_VERSION_IPV6 - (data[0] / 7) % 2);
 		break;
 	case 5: {
 		/* 클라이언트가 보낸 터널 안 패킷. 결과를 다시 써 보아 읽은 범위 밖을 가리키지 않는지도 본다. */
