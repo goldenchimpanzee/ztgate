@@ -215,8 +215,10 @@ static void build(int acl_enabled)
 		put("\"connector\":[");
 		dev = device_find(p->device_id);
 		for (g = 0; dev != NULL && g < dev->n_connector; g++) {
-			struct in_addr a = { .s_addr = dev->connector[g].addr };
-			put("%s\"%s/%u\"", g == 0 ? "" : ",", ip_str(a, ib), dev->connector[g].prefix_len);
+			char nb[IPPKT_ADDR_STRLEN];
+
+			put("%s\"%s/%u\"", g == 0 ? "" : ",", ip_addr_str(&dev->connector[g].net, nb),
+					dev->connector[g].bits);
 		}
 		put("],");
 		/* 태그는 policy.c 가 정한 글자(a-z 0-9 _ -)뿐이라 그대로 적어도 된다. */

@@ -302,21 +302,25 @@ static void relay_to_connector(int32_t sock, const device_t *conn_dev, uint8_t *
 static int relay_from_connector(int32_t sock, peer_t *conn, const device_t *conn_dev,
 		uint8_t *packet, size_t cap, int n)
 {
-	char sb[INET_ADDRSTRLEN], db[INET_ADDRSTRLEN];
+	char sb[IPPKT_ADDR_STRLEN], db[IPPKT_ADDR_STRLEN];
 	const uint8_t *ip = packet + PKT_HDR_LEN;
-	struct in_addr src, dst;
+	struct in_addr dst;
 	const device_t *to_dev;
 	net_ep_t dst_addr;
 	socklen_t dst_len;
+	ip_pkt_t pk;
 	peer_t *to;
 	int len;
 
-	memcpy(&src, ip + IP_SRC_OFF, IP_ADDR_LEN);
-	memcpy(&dst, ip + IP_DST_OFF, IP_ADDR_LEN);
+	if (ip_parse(ip, (size_t)n, &pk) < 0) {
+		LOG_LIMITED(LOG_DROP, "[drop] connector sent a malformed packet (%d bytes)\n", n);
+		STAT_INC(connector_dropped);
+		return -1;
+	}
 
-	if (!device_connector_has(conn_dev, src)) {
+	if (!device_connector_has(conn_dev, &pk.src)) {
 		LOG_LIMITED(LOG_DROP, "[drop] connector sent %s -> %s, source outside its networks\n",
-				ip_str(src, sb), ip_str(dst, db));
+				ip_addr_str(&pk.src, sb), ip_addr_str(&pk.dst, db));
 		STAT_INC(spoofed_src);
 		return -1;
 	}
@@ -325,15 +329,27 @@ static int relay_from_connector(int32_t sock, peer_t *conn, const device_t *conn
 	if (!flow_inbound_ok(ip, n)) {
 		STAT_INC(flow_dropped);
 		LOG_LIMITED(LOG_DENY, "[deny] connector sent %s -> %s, not a reply to a flow the client opened\n",
-				ip_str(src, sb), ip_str(dst, db));
+				ip_addr_str(&pk.src, sb), ip_addr_str(&pk.dst, db));
 		return -1;
 	}
 
-	to = peer_lookup(dst);
+	/* 받을 클라이언트는 IPv4 터널 주소로 찾는다. IPv6 는 터널 대역 안의 주소라야 하고, 그 짝인 IPv4
+	 * 주소의 세션이 IPv6 를 받는 버전(v11)이어야 한다. */
+	to = NULL;
+	if (pk.version == 4) {
+		memcpy(&dst, pk.dst.a, 4);
+		to = peer_lookup(dst);
+	}
+	else if (tun6_v4_of(pk.dst.a, &dst)) {
+		to = peer_lookup(dst);
+		if (to != NULL && to->version < PROTOCOL_VERSION_IPV6) {
+			to = NULL;
+		}
+	}
 	to_dev = to != NULL ? device_find(to->device_id) : NULL;
 	if (to == NULL || to->enroll || to_dev == NULL || to_dev->n_connector != 0) {
 		LOG_LIMITED(LOG_DROP, "[drop] connector sent %s -> %s, no client session there\n",
-				ip_str(src, sb), ip_str(dst, db));
+				ip_addr_str(&pk.src, sb), ip_addr_str(&pk.dst, db));
 		STAT_INC(connector_dropped);
 		return -1;
 	}
@@ -1545,9 +1561,12 @@ static int verify_token(const char *idp_file)
  * 출발지는 이 세션의 IPv6 터널 주소여야 한다. 규칙 파일이 있으면 IPv4 와 같은 acl_check 로 판정한다 —
  * IPv6 규칙이 없으면 모두 막힌다 (기본 거부). 규칙 파일이 없으면 IPv4 처럼 터널 대역 안(서버와 다른
  * 기기)까지만 통과시킨다. 커넥터의 IPv6 는 4단계다. */
-static void udp_data6(int32_t sock, int tun_fd, peer_t *peer, const uint8_t *ip, int n,
+static void udp_data6(int32_t sock, int tun_fd, peer_t *peer, uint8_t *packet, size_t cap, int n,
 		const net_ep_t *src, socklen_t srclen)
 {
+	const uint8_t *ip = packet + PKT_HDR_LEN;
+	const device_t *conn_dev;
+	int matched;
 	char sb[IPPKT_ADDR_STRLEN], db[IPPKT_ADDR_STRLEN];
 	const device_t *dev;
 	struct in_addr dst4;
@@ -1562,8 +1581,7 @@ static void udp_data6(int32_t sock, int tun_fd, peer_t *peer, const uint8_t *ip,
 	}
 
 	dev = device_find(peer->device_id);
-	if (dev == NULL || dev->n_connector != 0) {
-		LOG_LIMITED(LOG_DROP, "[drop] IPv6 from a connector idx=%08x (not carried yet)\n", peer->session_idx);
+	if (dev == NULL) {
 		return;
 	}
 
@@ -1614,6 +1632,20 @@ static void udp_data6(int32_t sock, int tun_fd, peer_t *peer, const uint8_t *ip,
 
 	/* 이 흐름의 답은 돌아올 때 들인다 (flow.h, -F). */
 	flow_outbound(ip, n);
+
+	/* 커넥터가 맡은 IPv6 대역이면 그 커넥터로 (IPv4 와 같다). */
+	conn_dev = device_connector_for(&pk.src, &pk.dst, connector_alive, &matched);
+	if (matched && conn_dev == NULL) {
+		LOG_LIMITED(LOG_DROP, "[drop] %s -> %s: no connector for that network is connected\n",
+				ip_addr_str(&pk.src, sb), ip_addr_str(&pk.dst, db));
+		STAT_INC(connector_offline);
+		return;
+	}
+	if (conn_dev != NULL) {
+		LOG_VERBOSE("[udp->connector] %d bytes %s -> %s\n", n, ip_addr_str(&pk.src, sb), ip_addr_str(&pk.dst, db));
+		relay_to_connector(sock, conn_dev, packet, cap, n);
+		return;
+	}
 
 	LOG_VERBOSE("[udp->tun] %d bytes %s -> %s\n", n, ip_addr_str(&pk.src, sb), ip_addr_str(&pk.dst, db));
 	if (write(tun_fd, ip, n) < 0) {
@@ -1668,15 +1700,8 @@ static void udp_data(int32_t sock, int tun_fd, uint8_t *packet, size_t cap, int 
 	}
 
 	ip = packet + PKT_HDR_LEN;
-	if (n >= IPPKT_V6_HDR && IP_VERSION(ip) == 6) {
-		udp_data6(sock, tun_fd, peer, ip, n, src, srclen);
-		return;
-	}
-	if (n < IP_MIN_HDR || IP_VERSION(ip) != 4){
-		return;
-	}
 
-	/* 커넥터가 보낸 내부망의 답. 출발지는 커넥터의 터널 주소가 아니다. */
+	/* 커넥터가 보낸 내부망의 답 (IPv4, IPv6). 출발지는 커넥터의 터널 주소가 아니다. */
 	conn_dev = device_find(peer->device_id);
 	if (conn_dev != NULL && conn_dev->n_connector != 0) {
 		if (relay_from_connector(sock, peer, conn_dev, packet, cap, n) == 0) {
@@ -1684,6 +1709,14 @@ static void udp_data(int32_t sock, int tun_fd, uint8_t *packet, size_t cap, int 
 			peer_touch(peer, src, srclen);
 			PEER_UNLOCK(peer);
 		}
+		return;
+	}
+
+	if (n >= IPPKT_V6_HDR && IP_VERSION(ip) == 6) {
+		udp_data6(sock, tun_fd, peer, packet, cap, n, src, srclen);
+		return;
+	}
+	if (n < IP_MIN_HDR || IP_VERSION(ip) != 4){
 		return;
 	}
 
@@ -1756,7 +1789,13 @@ static void udp_data(int32_t sock, int tun_fd, uint8_t *packet, size_t cap, int 
 	/* 이 흐름의 답은 돌아올 때 들인다 (flow.h, -F). */
 	flow_outbound(ip, n);
 
-	conn_dev = device_connector_for(inner, inner_dst, connector_alive, &matched);
+	{
+		ip_addr_t s4 = { .family = 4 }, d4 = { .family = 4 };
+
+		memcpy(s4.a, &inner.s_addr, 4);
+		memcpy(d4.a, &inner_dst.s_addr, 4);
+		conn_dev = device_connector_for(&s4, &d4, connector_alive, &matched);
+	}
 	if (matched && conn_dev == NULL) {
 		LOG_LIMITED(LOG_DROP, "[drop] %s -> %s: no connector for that network is connected\n",
 				ip_str(inner, ib), ip_str(inner_dst, ob));

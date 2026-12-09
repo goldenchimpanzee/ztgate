@@ -1382,6 +1382,72 @@ def udp6_packet(src, dst, sport, dport, payload):
     return struct.pack("!IHBB16s16s", 0x60000000, length, 17, 64, src, dst) + udp
 
 
+def connector6_tests(path):
+    """커넥터가 IPv6 내부망도 맡는다 (connector=fd00:77::/64, IPv6 계획 4단계). 기기 목록이 IPv6 대역을
+    읽고 틀린 대역을 거부하는지, 서버가 그 대역으로 가는 IPv6 를 커넥터의 세션으로 보내고 커넥터가 보낸
+    답을 클라이언트에게 돌려주는지, 대역 밖을 출발지로 댄 것은 버리는지."""
+    fd, bad_path = tempfile.mkstemp(prefix="devices.", suffix=".conf")
+    os.close(fd)
+    for bad in ("fd00:77::1/64", "::/0", "fd00::/129", "fd00::/x", "fd00::/"):
+        write_devices(bad_path, LINE1, "%s %s 10.0.0.9 connector=%s" % (CON_ID.hex(), CON_KEY.hex(), bad))
+        try:
+            r = subprocess.run([SERVER, str(PORT), bad_path], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                               timeout=5)
+            refused = r.returncode != 0
+        except subprocess.TimeoutExpired:
+            refused = False
+        expect("connector6: connector=%s is refused" % bad, refused, True)
+    os.unlink(bad_path)
+
+    net6 = "fd00:77::/64"
+    res6 = socket.inet_pton(socket.AF_INET6, "fd00:77::5")
+    me = tun6("10.0.0.3")
+    write_devices(path, LINE1, LINE2,
+                  "%s %s 10.0.0.9 connector=198.51.100.0/24 connector=%s" % (CON_ID.hex(), CON_KEY.hex(), net6))
+    fd, acl_path = tempfile.mkstemp(prefix="acl.", suffix=".conf")
+    with os.fdopen(fd, "w") as f:
+        f.write("any %s icmp any allow\nany any any any deny\n" % net6)
+    srv = Server(path, acl_path, opts=["-6", TUN6 + "/64"])
+    try:
+        expect("connector6: the server reads both networks",
+               "connector: 198.51.100.0/24 fd00:77::/64" in srv.text(), True)
+        cl, con = Client(), Client()
+        idx = session(cl)
+        expect("connector6: clients get the IPv6 network as a route", cl.config.endswith("routes %s" % net6), True)
+        r = con.request(dev_id=CON_ID)
+        r = con.auth(r[2], key=CON_KEY, dev_id=CON_ID)
+        cidx = r[1]
+        expect("connector6: the connector gets an IPv6 address but no routes", con.config,
+               "10.0.0.9/24 mtu 1400 routes - ipv6 %sa00:9/64 routes -" % TUN6)
+
+        ping = echo6_request(me, res6, 1)
+        cl.send(data(idx, None, ping))
+        r = con.recv()
+        expect("connector6: client -> its IPv6 network arrives in the connector's session",
+               r and (r[0], r[1], r[2] == ping), (DATA, cidx, True))
+
+        reply = echo6_request(res6, me, 2)
+        con.send(data(cidx, None, reply))
+        r = cl.recv()
+        expect("connector6: the network's IPv6 reply reaches the client", r and (r[0], r[2] == reply), (DATA, True))
+
+        before = len(srv.text())
+        con.send(data(cidx, None, echo6_request(socket.inet_pton(socket.AF_INET6, "fd00:99::5"), me, 3)))
+        expect("connector6: a source outside its networks is dropped", describe(cl.recv()), "no response")
+        expect("connector6: ...and the server says why", "source outside its networks" in srv.text()[before:], True)
+
+        before = len(srv.text())
+        con.send(data(cidx, None, echo6_request(res6, socket.inet_pton(socket.AF_INET6, "fd00:88::1"), 4)))
+        time.sleep(0.3)
+        expect("connector6: it cannot send outside the tunnel prefix",
+               "no client session there" in srv.text()[before:], True)
+    finally:
+        srv.stop()
+        os.unlink(acl_path)
+        write_devices(path, LINE1, LINE2)
+    return srv
+
+
 def flow6_tests(path):
     """-F 와 -6: IPv6 도 같은 흐름 표로 거른다. 시험 장비의 lo 에 fd00:77::1 을 붙여 '서버 뒤의 장비'로
     쓴다. 서버의 tun 에 붙은 /64 경로로 기기의 IPv6 주소에 보내면 tun_in 을 지난다."""
@@ -3060,6 +3126,7 @@ def main():
         logs.append(tag_tests(path).text())
         logs.append(flow_tests(path).text())
         logs.append(flow6_tests(path).text())
+        logs.append(connector6_tests(path).text())
         logs.append(tcp_tests(path).text())
         logs.append(tcp_fd_tests(path).text())
         logs.append(rate_limit_tests(path).text())

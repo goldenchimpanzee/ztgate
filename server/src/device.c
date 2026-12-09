@@ -205,19 +205,30 @@ const char *device_id_str(const uint8_t id[DEVICE_ID_LEN], char *dst)
 	return dst;
 }
 
-static uint32_t prefix_mask(uint8_t len)
+/* net 의 bits 뒤가 모두 0 인가. */
+static int host_bits_zero(const ip_addr_t *net, int bits)
 {
-	return len == 0 ? 0 : htonl(0xFFFFFFFFu << (32 - len));
+	int len = net->family == 4 ? 4 : 16;
+	int i;
+
+	for (i = bits / 8; i < len; i++) {
+		uint8_t keep = i == bits / 8 ? (uint8_t)(0xFF00 >> (bits % 8)) : 0;
+
+		if ((net->a[i] & (uint8_t)~keep) != 0) {
+			return 0;
+		}
+	}
+	return 1;
 }
 
-/* connector=a.b.c.d/n. /0 은 받지 않는다 — 모든 목적지를 한 커넥터로 보내라는 뜻이 되고,
- * 그건 인터넷으로 나가는 길을 커넥터에 맡기는 일이다. 주소의 호스트 부분이 0 이 아니면
- * 받지 않는다. 10.101.0.7/16 처럼 적은 사람이 무엇을 뜻했는지 짐작하지 않는다. */
+/* connector=a.b.c.d/n 이나 connector=fd00:10::/64. /0 은 받지 않는다 — 모든 목적지를 한 커넥터로
+ * 보내라는 뜻이 되고, 그건 인터넷으로 나가는 길을 커넥터에 맡기는 일이다. 주소의 호스트 부분이 0 이
+ * 아니면 받지 않는다. 10.101.0.7/16 처럼 적은 사람이 무엇을 뜻했는지 짐작하지 않는다. */
 static int parse_connector(const char *s, device_t *d)
 {
-	char buf[32];
+	char buf[64];
 	char *slash, *end;
-	struct in_addr addr;
+	ip_addr_t addr;
 	long bits;
 
 	if (strlen(s) >= sizeof(buf) || d->n_connector >= CONNECTOR_MAX_NETS) {
@@ -230,16 +241,16 @@ static int parse_connector(const char *s, device_t *d)
 		return -1;
 	}
 	*slash = '\0';
-	bits = strtol(slash + 1, &end, 10);
-	if (*end != '\0' || bits < 1 || bits > 32 || inet_pton(AF_INET, buf, &addr) != 1) {
+	if (slash[1] < '0' || slash[1] > '9' || ip_addr_parse(buf, &addr) < 0) {
 		return -1;
 	}
-	if ((addr.s_addr & ~prefix_mask((uint8_t)bits)) != 0) {
+	bits = strtol(slash + 1, &end, 10);
+	if (*end != '\0' || bits < 1 || bits > (addr.family == 4 ? 32 : 128) || !host_bits_zero(&addr, (int)bits)) {
 		return -1;
 	}
 
-	d->connector[d->n_connector].addr = addr.s_addr;
-	d->connector[d->n_connector].prefix_len = (uint8_t)bits;
+	d->connector[d->n_connector].net = addr;
+	d->connector[d->n_connector].bits = (uint8_t)bits;
 	d->n_connector++;
 
 	return 0;
@@ -260,12 +271,12 @@ int device_token_parse(const char *tok, device_t *d)
 	return posture_req_parse(tok, &d->require);
 }
 
-int device_connector_has(const device_t *dev, struct in_addr dst)
+int device_connector_has(const device_t *dev, const ip_addr_t *dst)
 {
 	int k;
 
 	for (k = 0; k < dev->n_connector; k++) {
-		if ((dst.s_addr & prefix_mask(dev->connector[k].prefix_len)) == dev->connector[k].addr) {
+		if (ip_prefix_match(dst, &dev->connector[k].net, dev->connector[k].bits)) {
 			return 1;
 		}
 	}
@@ -274,16 +285,16 @@ int device_connector_has(const device_t *dev, struct in_addr dst)
 }
 
 /* d 가 dst 를 맡은 가장 긴 접두어. 맡지 않으면 -1. */
-static int connector_len(const device_t *d, struct in_addr dst)
+static int connector_len(const device_t *d, const ip_addr_t *dst)
 {
 	int len = -1;
 	int k;
 
 	for (k = 0; k < d->n_connector; k++) {
-		const net_route_t *r = &d->connector[k];
+		const struct device_net *r = &d->connector[k];
 
-		if ((dst.s_addr & prefix_mask(r->prefix_len)) == r->addr && r->prefix_len > len) {
-			len = r->prefix_len;
+		if (ip_prefix_match(dst, &r->net, r->bits) && r->bits > len) {
+			len = r->bits;
 		}
 	}
 	return len;
@@ -291,16 +302,17 @@ static int connector_len(const device_t *d, struct in_addr dst)
 
 /* rendezvous hash 의 점수. 섞기만 하면 되고 비밀은 아니다 — 클라이언트가 목적지를 골라 어느 커넥터로
  * 갈지 정해도 그 커넥터가 맡은 대역 안이다. FNV-1a 로 모으고 splitmix64 의 끝 단계로 섞는다. */
-static uint64_t connector_score(struct in_addr src, struct in_addr dst, const uint8_t id[DEVICE_ID_LEN])
+static uint64_t connector_score(const ip_addr_t *src, const ip_addr_t *dst, const uint8_t id[DEVICE_ID_LEN])
 {
-	uint8_t buf[8 + DEVICE_ID_LEN];
+	uint8_t buf[32 + DEVICE_ID_LEN];
 	uint64_t h = 1469598103934665603ull;
+	size_t len = src->family == 4 ? 4 : 16;	/* IPv4 는 전과 같은 바이트를 섞는다 — 고르는 커넥터가 그대로다 */
 	size_t i;
 
-	memcpy(buf, &src.s_addr, 4);
-	memcpy(buf + 4, &dst.s_addr, 4);
-	memcpy(buf + 8, id, DEVICE_ID_LEN);
-	for (i = 0; i < sizeof(buf); i++) {
+	memcpy(buf, src->a, len);
+	memcpy(buf + len, dst->a, len);
+	memcpy(buf + 2 * len, id, DEVICE_ID_LEN);
+	for (i = 0; i < 2 * len + DEVICE_ID_LEN; i++) {
 		h = (h ^ buf[i]) * 1099511628211ull;
 	}
 	h ^= h >> 30;
@@ -311,7 +323,7 @@ static uint64_t connector_score(struct in_addr src, struct in_addr dst, const ui
 	return h;
 }
 
-const device_t *device_connector_for(struct in_addr src, struct in_addr dst,
+const device_t *device_connector_for(const ip_addr_t *src, const ip_addr_t *dst,
 		int (*alive)(const device_t *dev), int *matched)
 {
 	const device_t *best = NULL;
@@ -518,6 +530,7 @@ void device_dump(void)
 {
 	char ids[DEVICE_ID_STRLEN];
 	char ib[INET_ADDRSTRLEN];
+	char nb[IPPKT_ADDR_STRLEN];
 	int i, k;
 
 	printf("--- devices (%d) ---\n", ndevices);
@@ -529,9 +542,8 @@ void device_dump(void)
 				devices[i].require.need_disk ? "on" : "-",
 				devices[i].require.min_build);
 		for (k = 0; k < devices[i].n_connector; k++) {
-			struct in_addr a = { .s_addr = devices[i].connector[k].addr };
-			printf("%s%s/%u", k == 0 ? "  connector: " : " ", ip_str(a, ib),
-					devices[i].connector[k].prefix_len);
+			printf("%s%s/%u", k == 0 ? "  connector: " : " ", ip_addr_str(&devices[i].connector[k].net, nb),
+					devices[i].connector[k].bits);
 		}
 		for (k = 0; k < devices[i].tags.n; k++) {
 			printf("%s%s", k == 0 ? "  tags: " : " ", devices[i].tags.name[k]);

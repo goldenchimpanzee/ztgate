@@ -21,6 +21,7 @@
 
 #include "proto.h"
 #include "policy.h"
+#include "ippkt.h"
 
 /* 기기 목록이 담을 수 있는 수. 서버를 띄울 때 정한다 (-D, server.env 의 MAX_DEVICES). */
 #define DEVICES_DEFAULT 4096
@@ -46,9 +47,12 @@ typedef struct device {
 	/* 이 기기의 역할 (tag=eng). ACL 규칙이 이것으로 기기를 고른다 (policy.h). */
 	tag_set_t tags;
 
-	/* 커넥터라면 그것이 맡은 내부망 (connector=10.101.0.0/16). 비어 있으면 일반 기기다.
-	 * server.c 의 "커넥터" 주석. */
-	net_route_t connector[CONNECTOR_MAX_NETS];
+	/* 커넥터라면 그것이 맡은 내부망 (connector=10.101.0.0/16, connector=fd00:10::/64). 비어 있으면
+	 * 일반 기기다. IPv4 와 IPv6 를 함께 적는다 (ADR 0018). server.c 의 "커넥터" 주석. */
+	struct device_net {
+		ip_addr_t net;
+		uint8_t bits;
+	} connector[CONNECTOR_MAX_NETS];
 	uint8_t n_connector;
 
 	/* 서명이 맞는 AUTH 로 마지막에 쓴 nonce 의 발급 시각 (CLOCK_MONOTONIC 마이크로초). 그보다
@@ -83,11 +87,11 @@ int device_token_parse(const char *tok, device_t *d);
  * (src, dst, 기기 ID) 의 hash 가 가장 큰 것을 고른다. 같은 쌍은 늘 같은 커넥터로 가고, 하나가 빠지면
  * 그 커넥터의 쌍만 옮긴다. 맡은 커넥터가 없으면 *matched 가 0, 있지만 살아 있는 것이 없으면 *matched 가
  * 1 이고 NULL 이다. */
-const device_t *device_connector_for(struct in_addr src, struct in_addr dst,
+const device_t *device_connector_for(const ip_addr_t *src, const ip_addr_t *dst,
 		int (*alive)(const device_t *dev), int *matched);
 
-/* dst 가 이 커넥터가 맡은 대역 안이면 1. */
-int device_connector_has(const device_t *dev, struct in_addr dst);
+/* dst 가 이 커넥터가 맡은 대역 안이면 1. 주소족이 다른 대역에는 맞지 않는다. */
+int device_connector_has(const device_t *dev, const ip_addr_t *dst);
 
 /* 로그에 쓸 ID 문자열. dst 는 DEVICE_ID_STRLEN 이상이어야 한다. */
 #define DEVICE_ID_STRLEN (DEVICE_ID_LEN * 2 + 1)
