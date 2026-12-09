@@ -325,6 +325,7 @@ jobs:
           ctl '{"cmd":"serverkey_rotate_begin"}' | python3 -c 'import json,sys; r=json.load(sys.stdin); assert r["ok"] and r["phase"] == "rotating" and r["reloaded"], r'
           sudo head -c 5 /etc/ztgate/devices.conf.next | grep -qx 'next '
           [ "$(sudo stat -c %U:%a /etc/ztgate/server.key.next)" = ztgate:600 ]
+          sudo ztgate status | grep -q '서버 키 회전 중'
           ctl '{"cmd":"serverkey_rotate_begin"}' | python3 -c 'import json,sys; r=json.load(sys.stdin); assert not r["ok"] and "already" in r["error"], r'
           ctl '{"cmd":"serverkey_rotate_abort"}' | python3 -c 'import json,sys; r=json.load(sys.stdin); assert r["ok"] and r["phase"] == "idle", r'
           sudo test ! -e /etc/ztgate/server.key.next

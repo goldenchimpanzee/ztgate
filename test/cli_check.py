@@ -50,6 +50,8 @@ answers = {
                                 "not_moved": [{"id": "cd" * 16, "label": "db-connector", "tunnel_ip": "10.0.0.5", "connector": True}]},
     "serverkey_rotate_finish": {"ok": True, "finished": True, "restarted": True, "moved": 2, "not_moved": []},
 }
+if os.environ.get("FAKE_ROT"):
+    answers["status"].update(key_rotation={"phase": "rotating", "public_key_devices": 5, "moved": 3})
 if os.environ.get("FAKE_IPV6"):
     answers["status"].update(tunnel6="fd5a:7467:6174::/64", acl={"enabled": True, "rules": 3, "ipv6_rules": False})
 print(json.dumps(answers.get(req["cmd"], {"ok": False, "error": "unknown command"})))
@@ -135,6 +137,8 @@ def main():
     code, out, _ = run("status")
     expect("status, no tunnel IPv6: neither", "IPv6" in out, False)
 
+    code, out, _ = run("status", extra={"FAKE_ROT": "1"})
+    expect("status: a rotation in progress is a warning", "서버 키 회전 중: 공개키 기기 5대 중 3대" in out, True)
     code, out, _ = run("serverkey")
     expect("serverkey: status by default", last(), {"cmd": "serverkey_rotate_status"})
     expect("serverkey: phase, counts and the connector not moved",

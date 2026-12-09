@@ -149,6 +149,12 @@ def show_status(r, paint):
     acl = r.get("acl") or {}
     if r.get("tunnel6") and acl.get("enabled") and acl.get("ipv6_rules") is False:
         print("  " + paint("warn", "터널 안 IPv6(%s)를 켰지만 ACL 에 IPv6 규칙이 없어 IPv6 는 모두 막힙니다." % r["tunnel6"]))
+    rot = r.get("key_rotation")
+    if rot and rot.get("phase") == "switched":
+        print("  " + paint("warn", "서버 키를 바꿨지만 기기 목록에 아직 합치지 않았습니다 (sudo ztgate serverkey finish)."))
+    elif rot:
+        print("  " + paint("warn", "서버 키 회전 중: 공개키 기기 %d대 중 %d대가 옮겼습니다. 다 옮기면 sudo ztgate serverkey finish."
+                           % (rot.get("public_key_devices", 0), rot.get("moved", 0))))
     denied = sum(cnt.get(k, 0) for k in ("deny_unknown_device", "deny_bad_auth", "deny_tun_ip", "deny_posture"))
     facts = [("세션", num(len(sessions))), ("등록 기기", num(r.get("registered_devices"))),
              ("ACL 규칙", num(r.get("acl", {}).get("rules", 0))), ("핸드셰이크", num(cnt.get("handshake_ok", 0))),

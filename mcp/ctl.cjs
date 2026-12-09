@@ -1010,6 +1010,19 @@ async function status() {
 		st.last_log = tailLog(15);
 	}
 
+	/* 서버 키 회전을 시작해 두고 끝내지 않았으면 알린다 (serverkey_rotate_status 의 요약). 회전 파일을
+	 * 읽지 못해도 상태는 답한다. */
+	try {
+		const rot = rotationState();
+
+		if (rot.phase !== 'idle') {
+			st.key_rotation = { phase: rot.phase, public_key_devices: rot.devices.length,
+				moved: rot.devices.length - rot.pending.length };
+		}
+	} catch (e) {
+		st.key_rotation_error = e instanceof CtlError ? e.message : `internal error: ${e.code || e.name}`;
+	}
+
 	return st;
 }
 
