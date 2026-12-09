@@ -120,11 +120,19 @@ systemd 는 서버를 root 가 아닌 `ztgate` 계정으로 실행합니다. `/e
 ```
 10.0.0.0/24   10.10.0.0/16  tcp  443  allow  tag=eng firewall=on
 10.0.0.0/24   10.10.5.20    tcp  22   allow  group=ops
+10.0.0.0/24   host=git.corp.example  tcp  443  allow
 ```
 
 - `tag=` 는 기기의 역할입니다.
 - `user=` 와 `group=` 은 로그인한 사용자입니다. 사용자 로그인을 켰을 때만 씁니다.
 - `firewall=on` 같은 조건은 그 순간의 PC 포스처를 봅니다.
+- `host=` 는 목적지를 이름으로 씁니다. 이름을 푸는 타이머를 한 번 켜 둡니다. 서버 장비가 1분마다 그 이름을 풀어 바뀐 주소를 엽니다.
+
+  ```bash
+  sudo systemctl enable --now ztgate-hosts.timer
+  ```
+
+  막는 규칙(`deny`)은 이름이 아니라 대역으로 씁니다. 이름이 아직 풀리지 않았으면 그 규칙은 아무것도 막지 않습니다.
 
 ![허용과 거부 배지, 조건, acl.conf 와 같은 문법의 편집기가 있는 웹 관리 콘솔의 ACL 화면](../assets/screens/console-acl.png)
 

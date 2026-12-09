@@ -188,12 +188,14 @@ ping 10.0.0.1
 # acl.conf: 위에서부터 첫 일치, 일치하는 규칙이 없으면 거부
 # src          dst              proto  dport  action  [포스처 조건] [tag=역할]
 10.0.0.0/24    10.101.0.0/16    tcp    443    allow
+10.0.0.0/24    host=git.corp.example  tcp  443  allow
 10.0.0.0/24    10.101.0.7       tcp    22     allow   firewall=on tag=eng
 any            any              any    any    deny
 ```
 
 - **태그(`tag=`)는 기기의 역할입니다.** 규칙에 태그를 적으면 그 태그 중 하나를 가진 기기의 규칙이 됩니다. 출발지 주소와 같은 자리라, 태그가 맞지 않는 기기에게는 그 규칙이 없는 것이고 다음 규칙을 봅니다 (조건에 못 미쳐 거부되는 포스처·사용자 조건과 다릅니다). 터널 주소를 하나씩 적지 않고 "엔지니어 노트북"처럼 묶게 됩니다. 영문 소문자, 숫자, `_` `-` 의 32자까지, 기기 하나와 규칙 하나에 넷까지. 등록 코드에 적은 태그는 등록된 기기에 그대로 옮겨집니다. 경로도 그 기기의 태그로 뽑습니다.
 - **`fulltunnel` 을 붙인 allow 규칙은 기기에 기본 경로(0.0.0.0/0)를 내려 줍니다.** 목적지가 `any` 인 allow 에만 붙습니다. 무엇이 지나가는지는 여전히 위에서부터의 규칙이 정하므로, 내부 대역을 막는 deny 를 그 줄 위에 둡니다. 예: `10.0.0.0/24  any  any  any  allow  fulltunnel tag=remote`. Windows 클라이언트는 서버 주소마다 지금의 길을 /32 로 고정한 뒤 `0.0.0.0/1` 과 `128.0.0.0/1` 을 터널로 보내고(로그 `[cfg] full tunnel on`), 네트워크가 바뀌면 다시 고정합니다. 같은 랜의 주소와 IPv6 는 터널 밖으로 갑니다. Linux 클라이언트도 같은 방식으로 겁니다. 서버로 가는 길은 `/proc/net/route` 의 main 표에서 고르고, 바깥 네트워크가 바뀌어도 다시 고정하지 않으므로 와이파이를 바꾸면 클라이언트를 다시 띄웁니다.
+- **목적지를 이름으로 쓸 수 있습니다 (`host=<이름>`).** 주소가 자주 바뀌는 사내 서비스를 대역째 열지 않고 그 이름의 주소만 엽니다 ([ADR 0016](docs/decisions/0016-acl-host-rules.md)). 서버는 이름을 풀지 않습니다. `ztgate-hosts.timer`(`sudo systemctl enable --now ztgate-hosts.timer`)가 1분마다 `tools/hosts/ztgate_hosts.py` 를 돌려 서버 장비의 resolver 로 풀고 `/etc/ztgate/acl-hosts` 에 적은 뒤, 바뀌었을 때만 서버에 다시 읽게 합니다(`-H`). 지난 15분 안에 본 주소를 모두 열어, 기기의 DNS 캐시에 남은 옛 주소나 돌아가며 주는 다른 주소로 가도 막히지 않습니다. 풀이가 실패하면 마지막 주소가 그동안 남습니다. 한 이름에 주소 16개까지, 기기에는 주소마다 /32 경로가 내려갑니다. 아직 풀리지 않은 이름의 규칙은 아무것에도 맞지 않습니다 (서버 로그 `not resolved yet`). 그래서 막는 것은 이름이 아니라 대역으로 씁니다. 풀리기 전의 `deny host=` 는 아무것도 막지 못합니다. `fulltunnel` 은 이름 규칙에 붙지 않습니다.
 - 한 줄은 510자까지입니다. 더 긴 줄은 잘라 읽지 않고 그 파일을 거부합니다.
 - **포트(dport)는 TCP 와 UDP 에만 걸립니다.** `proto` 가 `any` 인 규칙은 ICMP, GRE, ESP 같은 다른 프로토콜의 패킷을 포트와 상관없이 맞춥니다. 그래서 `any  10.101.0.9  any  22  deny` 는 그 주소의 22번으로 가는 TCP 와 UDP 에 더해, 그 주소로 가는 다른 프로토콜의 패킷을 모두 막습니다. `allow` 도 같아서, 포트를 적은 `any` 규칙은 그 목적지로 가는 ICMP 를 엽니다.
 - 대역 길이, 프로토콜 번호, 포트는 10진수로만 적습니다. 프로토콜은 `tcp`, `udp`, `icmp`, `any` 나 번호이고, 포트는 `443`, `1000-2000`, `any` 입니다. `10.20.0.0/l6`, `tpc`, `80,443` 처럼 틀린 값이 하나라도 있으면 그 파일 전체를 거부합니다.
@@ -414,6 +416,7 @@ mcp/install.sh                 # 일반 계정으로 실행한다. 필요한 곳
 | `/etc/ztgate/devices.conf` | 기기 목록. 등록 코드로 온 기기를 서버가 직접 적는다 |
 | `/etc/ztgate/enroll.conf` | 등록 코드의 대기 목록 |
 | `/etc/ztgate/acl.conf` | 있으면 ACL이 켜진다 |
+| `/etc/ztgate/acl-hosts` | ACL 의 `host=` 이름의 주소. `ztgate-hosts.timer` 가 쓴다. 손으로 고치지 않는다 |
 | `/etc/ztgate/idp.conf`, `jwks.json` | 있으면 사용자 로그인을 받는다 |
 | `/etc/ztgate/dns.conf` | 있으면 내부 DNS 를 기기에 내려 준다 |
 | `/etc/ztgate/server.key` | 서버 키. 설치할 때 한 번 만든다. 서버가 지키는 비밀은 이것 하나다. 바꾸면 등록 코드로 올라온 기기가 모두 다시 등록해야 한다 |
@@ -443,6 +446,7 @@ sudo ztgate setup --public-address vpn.example.com      # 설정, 방화벽 포�
 | 기기 추가 | 웹 콘솔의 등록 코드 화면, 또는 `echo '{"cmd":"enroll_create","label":"laptop"}' \| sudo ztgate_ctl` 로 코드(와 초대 링크)를 만들어 건넨다. `docker/enroll-code.sh` 는 컨테이너와 손으로 띄운 서버용이다 |
 | 정책 바꾸기 | `acl.conf`나 `devices.conf`를 고치고 `sudo systemctl reload ztgate`. 붙어 있는 기기는 다음 keepalive(10초 이내)부터 따른다 |
 | 기기 폐기 | `devices.conf`에서 그 줄을 지우고 reload. 서버가 다시 읽는 그 자리에서 그 기기의 세션을 내린다 |
+| 이름 규칙의 주소 | `ztgate-hosts.timer` 가 1분마다 풀어 바뀌었으면 reload 한다. 바로 풀려면 `sudo systemctl start ztgate-hosts`. 지금 붙은 주소는 `/etc/ztgate/acl-hosts` 나 MCP 의 `acl_get`(`resolved`)에서 본다 |
 | IdP 키 교체 | `ztgate-jwks.timer` 가 15분마다 받아 바뀌었으면 reload 한다. 바로 받으려면 `sudo systemctl start ztgate-jwks`. 깨진 묶음은 깔지 않고, 서버도 깨진 파일이면 이전 키를 그대로 쓴다 |
 | ACL 켜고 끄기 | `acl.conf`를 만들거나 지우고 restart. 켜고 끄는 것은 시작할 때만 정해진다 |
 | 무슨 일이 있었나 | `sudo tail -f /var/log/ztgate/audit.log` (세션, 거절, 접근, 로그인, 정책 변경, 관리 작업). 패키지의 logrotate 가 주마다 돌려 12주를 남긴다 |
@@ -661,7 +665,7 @@ flowchart TB
 | **이벤트 루프** | epoll 하나에 UDP 소켓, tun, 상태 소켓을 건다. 기본은 스레드 하나이고, `-w N` 이면 워커마다 같은 루프가 돌며 세션 표를 읽기 / 쓰기 잠금으로 나눠 쓴다 ([0005](docs/decisions/0005-workers-table-rwlock.md)). 1초 타임아웃으로 깨어 세션 만료와 `SIGHUP` 다시 읽기를 처리한다 (시그널 핸들러는 플래그만 세운다) | `server.c` |
 | **피어 테이블** | 32bit 세션 번호 = 상위 16bit 난수(`getrandom`) + 하위 16bit 자리 번호. 받은 패킷의 세션은 **배열 인덱싱 한 번**으로 찾고, 번호 전체를 비교해 같은 자리를 다시 쓴 뒤의 옛 번호는 무효다. 그래서 표의 크기(`-S`, 기본 4096)는 2^16 까지만 받는다. 송신 쪽(tun → UDP)은 inner 목적지 주소의, 커넥터로 보낼 때는 기기 ID 의 해시 색인으로 찾는다 | `peer.c` |
 | **재전송 창** | 세션 패킷의 64bit `counter` 가 GCM nonce 이자 순번이다. 받아들인 가장 큰 값과 그 아래 64개를 비트맵으로 기억해, 순서가 바뀐 패킷은 받고 같은 값은 버린다. 포스처 보고(keepalive)만은 순서대로만 받는다 | `secure.c`, `server.c` |
-| **ACL** | `src / dst / proto / dport`, 위에서부터 첫 일치, 일치하는 규칙이 없으면 거부. 규칙마다 포스처 조건을 붙일 수 있다. **상태를 추적하지 않는다** (conntrack 없음). 클라이언트가 보낸 방향에만 걸린다 | `acl.c`, `policy.c` |
+| **ACL** | `src / dst / proto / dport`, 목적지는 대역이나 `host=` 이름(풀린 주소 16개까지와 비교), 위에서부터 첫 일치, 일치하는 규칙이 없으면 거부. 규칙마다 포스처 조건을 붙일 수 있다. **상태를 추적하지 않는다** (conntrack 없음). 클라이언트가 보낸 방향에만 걸린다 | `acl.c`, `policy.c` |
 | **시계** | 세션 만료, nonce 수명은 `CLOCK_MONOTONIC` 으로 잰다. 시스템 시간을 바꿔도 세션이 한꺼번에 만료되지 않는다 | `peer.c`, `server.c` |
 | **로그** | 밖에서 아무나 일으킬 수 있는 줄(위조, 모르는 세션, ACL 거부, 짧은 핸드셰이크)은 종류마다 1초에 20줄까지만 찍고 넘친 수를 한 줄로 알린다. 통과한 패킷마다의 줄은 `-v` 일 때만. 버린 패킷은 상태 소켓의 카운터가 모두 센다 | `server.c` |
 | **무중단 정책 변경** | `SIGHUP` 으로 기기 목록, ACL, 등록 대기 목록을 임시 표에 읽어 검사가 끝난 뒤에만 바꿔 끼운다. 파일이 깨져 있으면 이전 것을 그대로 쓴다. 열린 세션은 다음 패킷 / 다음 keepalive 부터 새 정책을 따르고, 목록에서 빠졌거나 키가 바뀐 기기의 세션은 바꿔 끼운 그 자리에서 내린다 | `server.c`, `device.c`, `acl.c` |
