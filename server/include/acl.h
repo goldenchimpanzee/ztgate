@@ -1,6 +1,8 @@
 #ifndef ACL_H
 #define ACL_H
 
+#include <stdint.h>
+
 #include <netinet/in.h>
 
 #include "proto.h"
@@ -11,6 +13,11 @@
 #define RULES_DEFAULT 1024
 #define RULES_LIMIT   65536
 #define ACL_ANY_PROTO 0
+
+/* 목적지를 이름으로 쓴 규칙 (host=<이름>, ADR 0016). 이름은 서버 밖의 ztgate_hosts.py 가 풀어
+ * 주소 파일(-H)에 적고, 서버는 ACL 을 읽을 때 그 파일에서 주소를 붙인다. */
+#define ACL_HOST_LEN   254	/* DNS 이름 253자 + NUL */
+#define ACL_HOST_ADDRS 16	/* 한 이름에 붙이는 주소 */
 
 /* 규칙의 action 은 ACL_DENY / ACL_ALLOW 둘뿐이다. ACL_DENY_POSTURE 와 ACL_DENY_USER 는
  * acl_check 의 판정으로만 나온다 — 허용 규칙에 걸렸지만 그 규칙이 요구하는 포스처에
@@ -43,6 +50,12 @@ struct acl_rule {
 
     /* fulltunnel: 이 규칙을 받는 기기에 기본 경로(0.0.0.0/0)를 내려 준다. dst 가 any 인 allow 에만. */
     int            full_tunnel;
+
+    /* host=<이름> 이면 목적지는 dst_addr / dst_mask 가 아니라 아래 주소들이다. 주소가 없으면
+     * (아직 풀리지 않았으면) 이 규칙은 아무 패킷에도 맞지 않는다. */
+    char           host[ACL_HOST_LEN];
+    uint32_t       host_addr[ACL_HOST_ADDRS];
+    int            n_host_addr;
 };
 
 /* 규칙 max 줄을 담을 표를 잡고 비운다 (1..RULES_LIMIT). 이미 잡은 크기와 같으면 비우기만 한다.
@@ -50,7 +63,7 @@ struct acl_rule {
 int acl_init(int max);
 /* 읽은 규칙 수를 돌려준다. 파일을 못 읽거나 형식이 틀리면 -1 이고, 그때는 이전에
  * 읽어 둔 규칙이 그대로 남는다. */
-int  acl_load(const char *path);
+int  acl_load(const char *path, const char *hosts_path);
 /* posture 는 이 패킷을 보낸 세션이 마지막으로 보고한 값이고, who 는 그 세션에 로그인한
  * 사용자다 (없으면 NULL). tags 는 그 세션을 연 기기의 태그 (없으면 NULL). */
 int  acl_check(const unsigned char *pkt, int len, const posture_report_t *posture,

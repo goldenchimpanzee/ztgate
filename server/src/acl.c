@@ -1,3 +1,4 @@
+#include <errno.h>
 #include <netinet/in.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -145,11 +146,107 @@ static int parse_port(const char *s, unsigned short *lo, unsigned short *hi)
 	return 0;
 }
 
-int acl_load(const char *path)
+/* DNS 이름: 글자, 숫자, '-' 로 된 63자까지의 칸을 '.' 으로 잇는다. 253자까지. 칸은 '-' 로 시작하거나
+ * 끝나지 않는다. 대문자는 소문자로 바꿔 둔다 (DNS 는 대소문자를 가리지 않는다). */
+static int host_name_ok(char *s)
 {
+	size_t n = strlen(s), label = 0, i;
+
+	if (n == 0 || n >= ACL_HOST_LEN) {
+		return 0;
+	}
+	for (i = 0; i < n; i++) {
+		char c = s[i];
+
+		if (c >= 'A' && c <= 'Z') {
+			s[i] = c = (char)(c - 'A' + 'a');
+		}
+		if (c == '.') {
+			if (label == 0 || s[i - 1] == '-') {
+				return 0;
+			}
+			label = 0;
+			continue;
+		}
+		if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-')) {
+			return 0;
+		}
+		if (c == '-' && label == 0) {
+			return 0;
+		}
+		if (++label > 63) {
+			return 0;
+		}
+	}
+	return label != 0 && s[n - 1] != '-';
+}
+
+/* 주소 파일(-H)에서 name 의 주소를 rule 에 붙인다. 한 줄이 "이름 주소 주소 ..." 다. 줄이 없으면
+ * 주소 없이 0, 파일이 깨졌으면 -1. 파일이 없으면 모든 이름이 아직 풀리지 않은 것이다. */
+static int host_lookup(FILE *hosts, struct acl_rule *r)
+{
+	char line[1024];
+	char *tok, *save;
+	int lineno = 0;
+
+	r->n_host_addr = 0;
+	if (hosts == NULL) {
+		return 0;
+	}
+	rewind(hosts);
+	while (fgets(line, sizeof(line), hosts) != NULL) {
+		lineno++;
+		if (strchr(line, '\n') == NULL && !feof(hosts)) {
+			fprintf(stderr, "acl hosts: line %d: too long\n", lineno);
+			return -1;
+		}
+		tok = strtok_r(line, " \t\r\n", &save);
+		if (tok == NULL || tok[0] == '#') {
+			continue;
+		}
+		if (!host_name_ok(tok)) {
+			fprintf(stderr, "acl hosts: line %d: bad name '%s'\n", lineno, tok);
+			return -1;
+		}
+		if (strcmp(tok, r->host) != 0) {
+			continue;
+		}
+		while ((tok = strtok_r(NULL, " \t\r\n", &save)) != NULL) {
+			struct in_addr a;
+
+			if (inet_pton(AF_INET, tok, &a) != 1) {
+				fprintf(stderr, "acl hosts: line %d: bad address '%s'\n", lineno, tok);
+				return -1;
+			}
+			if (r->n_host_addr == ACL_HOST_ADDRS) {
+				fprintf(stderr, "acl hosts: line %d: more than %d addresses\n", lineno, ACL_HOST_ADDRS);
+				return -1;
+			}
+			r->host_addr[r->n_host_addr++] = a.s_addr;
+		}
+		return 0;
+	}
+	return 0;
+}
+
+static int host_match(const struct acl_rule *r, struct in_addr dst)
+{
+	int k;
+
+	for (k = 0; k < r->n_host_addr; k++) {
+		if (r->host_addr[k] == dst.s_addr) {
+			return 1;
+		}
+	}
+	return 0;
+}
+
+int acl_load(const char *path, const char *hosts_path)
+{
+	FILE *hosts = NULL;
 	FILE *fp;
 	char  line[CONF_LINE_MAX];
-	char  s_src[64], s_dst[64], s_proto[16], s_port[32], s_act[16];
+	char  s_src[64], s_dst[ACL_HOST_LEN + 8], s_proto[16], s_port[32], s_act[16];
 	char *tok;
 	int   lineno = 0;
 	int   nf, used, ur;
@@ -157,6 +254,13 @@ int acl_load(const char *path)
 	fp = fopen(path, "r");
 	if (fp == NULL) {
 		perror("fopen acl"); return -1;
+	}
+	if (hosts_path != NULL) {
+		hosts = fopen(hosts_path, "r");
+		if (hosts == NULL && errno != ENOENT) {
+			perror("fopen acl hosts");
+			goto fail;
+		}
 	}
 
 	nstaged = 0;
@@ -168,8 +272,7 @@ int acl_load(const char *path)
 		lineno++;
 		if (!CONF_LINE_WHOLE(line, fp)) {
 			fprintf(stderr, "acl: line %d: longer than %d characters\n", lineno, CONF_LINE_MAX - 2);
-			fclose(fp);
-			return -1;
+			goto fail;
 		}
 
 		hash = strchr(line, '#');
@@ -179,33 +282,46 @@ int acl_load(const char *path)
 
 		/* 빈 줄과 주석만 있는 줄은 넘어간다. 그 밖에 필드가 모자란 줄은 실패다.
 		 * 조용히 건너뛰면 deny 한 줄이 빠진 채로 뒤의 넓은 allow 가 적용된다. */
-		nf = sscanf(line, "%63s %63s %15s %31s %15s%n",
+		nf = sscanf(line, "%63s %261s %15s %31s %15s%n",
 				s_src, s_dst, s_proto, s_port, s_act, &used);
 		if (nf <= 0) {
 			continue;
 		}
 		if (nf != 5) {
 			fprintf(stderr, "acl: line %d: expected <src> <dst> <proto> <dport> <action> [requirements]\n", lineno);
-			fclose(fp);
-			return -1;
+			goto fail;
 		}
 
 		if (nstaged >= cap) {
 			fprintf(stderr, "acl: too many rules (max %d, -R / MAX_RULES)\n", cap);
-			fclose(fp);
-			return -1;
+			goto fail;
 		}
 
 		r = &staged[nstaged];
 		memset(r, 0, sizeof(*r));
+
+		if (strncmp(s_dst, "host=", 5) == 0) {
+			if (!host_name_ok(s_dst + 5)) {
+				fprintf(stderr, "acl: line %d: bad host name '%s' (letters, digits, - and ., at most 253)\n",
+						lineno, s_dst + 5);
+				goto fail;
+			}
+			memcpy(r->host, s_dst + 5, strlen(s_dst + 5) + 1);
+			if (host_lookup(hosts, r) < 0) {
+				goto fail;
+			}
+			if (r->n_host_addr == 0) {
+				printf("acl: line %d: host %s not resolved yet, the rule matches nothing\n", lineno, r->host);
+			}
+			strcpy(s_dst, "any");
+		}
 
 		if (parse_cidr(s_src, &r->src_addr, &r->src_mask) < 0 ||
 				parse_cidr(s_dst, &r->dst_addr, &r->dst_mask) < 0 ||
 				parse_proto(s_proto, &r->proto) < 0 ||
 				parse_port(s_port, &r->dport_lo, &r->dport_hi) < 0) {
 			fprintf(stderr, "acl: parse error at line %d\n", lineno);
-			fclose(fp);
-			return -1;
+			goto fail;
 		}
 
 		if      (strcmp(s_act, "allow") == 0) {
@@ -216,8 +332,7 @@ int acl_load(const char *path)
 		}
 		else {
 			fprintf(stderr, "acl: unknown action '%s' at line %d\n", s_act, lineno);
-			fclose(fp);
-			return -1;
+			goto fail;
 		}
 
 		/* action 뒤에 남은 단어들이 조건이다. 포스처 조건은 기기 목록과 같은 문법이고,
@@ -234,8 +349,7 @@ int acl_load(const char *path)
 			if (ur < 0) {
 				fprintf(stderr, "acl: line %d: bad tag '%s' (a-z 0-9 _ -, at most %d per rule)\n",
 						lineno, tok, TAG_MAX);
-				fclose(fp);
-				return -1;
+				goto fail;
 			}
 			ur = user_req_parse(tok, &r->users);
 			if (ur == 0) {
@@ -244,13 +358,11 @@ int acl_load(const char *path)
 			if (ur < 0) {
 				fprintf(stderr, "acl: line %d: bad user condition '%s' (letters, digits, . _ @ + - /; at most %d per rule)\n",
 						lineno, tok, USER_REQ_MAX);
-				fclose(fp);
-				return -1;
+				goto fail;
 			}
 			if (posture_req_parse(tok, &r->require) < 0) {
 				fprintf(stderr, "acl: line %d: unknown requirement '%s'\n", lineno, tok);
-				fclose(fp);
-				return -1;
+				goto fail;
 			}
 		}
 
@@ -258,25 +370,33 @@ int acl_load(const char *path)
 		 * 있을 때만 막는다"가 되는데, 그렇게 읽히길 바라고 쓴 사람은 없을 것이다. */
 		if (r->action == ACL_DENY && (!posture_req_empty(&r->require) || !user_req_empty(&r->users))) {
 			fprintf(stderr, "acl: line %d: requirements are only for allow rules\n", lineno);
-			fclose(fp);
-			return -1;
+			goto fail;
 		}
 
-		if (r->full_tunnel && (r->action != ACL_ALLOW || r->dst_mask.s_addr != 0)) {
+		if (r->full_tunnel && (r->action != ACL_ALLOW || r->dst_mask.s_addr != 0 || r->host[0] != '\0')) {
 			fprintf(stderr, "acl: line %d: fulltunnel is only for allow rules with dst any\n", lineno);
-			fclose(fp);
-			return -1;
+			goto fail;
 		}
 
 		nstaged++;
 	}
 
 	fclose(fp);
+	if (hosts != NULL) {
+		fclose(hosts);
+	}
 
 	memcpy(rules, staged, (size_t)nstaged * sizeof(*rules));
 	nrules = nstaged;
 
 	return nrules;
+
+fail:
+	fclose(fp);
+	if (hosts != NULL) {
+		fclose(hosts);
+	}
+	return -1;
 }
 
 int acl_check(const unsigned char *pkt, int len, const posture_report_t *posture,
@@ -325,7 +445,7 @@ int acl_check(const unsigned char *pkt, int len, const posture_report_t *posture
 		if (!tag_match(&r->tags, tags)) {
 			continue;
 		}
-		if ((dst.s_addr & r->dst_mask.s_addr) != r->dst_addr.s_addr) {
+		if (r->host[0] != '\0' ? !host_match(r, dst) : (dst.s_addr & r->dst_mask.s_addr) != r->dst_addr.s_addr) {
 			continue;
 		}
 
@@ -385,11 +505,19 @@ void acl_dump(void)
 		inet_ntop(AF_INET, &r->src_addr, a, sizeof(a));
 		inet_ntop(AF_INET, &r->dst_addr, b, sizeof(b));
 
-		printf("[%d] %s/%d -> %s/%d proto=%d dport=%u-%u %s", i,
-				a, mask_bits(r->src_mask),
-				b, mask_bits(r->dst_mask),
-				r->proto, r->dport_lo, r->dport_hi,
-				r->action == ACL_ALLOW ? "allow" : "deny");
+		if (r->host[0] != '\0') {
+			printf("[%d] %s/%d -> host=%s (%d addresses) proto=%d dport=%u-%u %s", i,
+					a, mask_bits(r->src_mask), r->host, r->n_host_addr,
+					r->proto, r->dport_lo, r->dport_hi,
+					r->action == ACL_ALLOW ? "allow" : "deny");
+		}
+		else {
+			printf("[%d] %s/%d -> %s/%d proto=%d dport=%u-%u %s", i,
+					a, mask_bits(r->src_mask),
+					b, mask_bits(r->dst_mask),
+					r->proto, r->dport_lo, r->dport_hi,
+					r->action == ACL_ALLOW ? "allow" : "deny");
+		}
 		if (!posture_req_empty(&r->require)) {
 			printf("  require: firewall=%s antivirus=%s disk=%s min-build=%u",
 					r->require.need_firewall ? "on" : "-",
@@ -426,6 +554,25 @@ void acl_dump(void)
  * 채운 개수를 돌려준다. 한 번에 내려 줄 수 있는 경로는 프로토콜이 정한 NET_MAX_ROUTES
  * 개라 규칙보다 적다. 자리가 모자라 빠진 규칙의 수는 dropped 에 적는다 — 빠진 대역은
  * 클라이언트가 터널로 보내지 않으므로 규칙이 있어도 닿지 않는다. */
+/* 같은 경로가 이미 있으면 그대로, 자리가 없으면 dropped 를 센다. 채운 개수를 돌려준다. */
+static int route_add(net_route_t *out, int n, int max, uint32_t addr, int bits, int *dropped)
+{
+	int k;
+
+	for (k = 0; k < n; k++) {
+		if (out[k].addr == addr && out[k].prefix_len == bits) {
+			return n;
+		}
+	}
+	if (n == max) {
+		(*dropped)++;
+		return n;
+	}
+	out[n].addr = addr;
+	out[n].prefix_len = (uint8_t)bits;
+	return n + 1;
+}
+
 int acl_routes(struct in_addr src, const tag_set_t *tags, struct in_addr subnet, int subnet_bits,
 		net_route_t *out, int max, int *dropped)
 {
@@ -433,7 +580,7 @@ int acl_routes(struct in_addr src, const tag_set_t *tags, struct in_addr subnet,
 	const struct acl_rule *r;
 	int bits;
 	int n = 0;
-	int i, k;
+	int i, h;
 
 	*dropped = 0;
 	subnet_mask.s_addr = subnet_bits == 0 ? 0 : htonl(0xFFFFFFFFu << (32 - subnet_bits));
@@ -444,7 +591,18 @@ int acl_routes(struct in_addr src, const tag_set_t *tags, struct in_addr subnet,
 		if (r->action != ACL_ALLOW ||
 				(src.s_addr & r->src_mask.s_addr) != r->src_addr.s_addr ||
 				!tag_match(&r->tags, tags) ||
-				(r->dst_mask.s_addr == 0 && !r->full_tunnel)) {
+				(r->dst_mask.s_addr == 0 && !r->full_tunnel && r->host[0] == '\0')) {
+			continue;
+		}
+
+		/* 이름 규칙은 지금 붙은 주소마다 /32 다. */
+		if (r->host[0] != '\0') {
+			for (h = 0; h < r->n_host_addr; h++) {
+				if ((r->host_addr[h] & subnet_mask.s_addr) == subnet.s_addr && subnet_bits > 0) {
+					continue;
+				}
+				n = route_add(out, n, max, r->host_addr[h], 32, dropped);
+			}
 			continue;
 		}
 
@@ -455,23 +613,7 @@ int acl_routes(struct in_addr src, const tag_set_t *tags, struct in_addr subnet,
 			continue;
 		}
 
-		for (k = 0; k < n; k++) {
-			if (out[k].addr == r->dst_addr.s_addr && out[k].prefix_len == bits) {
-				break;
-			}
-		}
-		if (k < n) {
-			continue;
-		}
-
-		if (n == max) {
-			(*dropped)++;
-			continue;
-		}
-
-		out[n].addr = r->dst_addr.s_addr;
-		out[n].prefix_len = (uint8_t)bits;
-		n++;
+		n = route_add(out, n, max, r->dst_addr.s_addr, bits, dropped);
 	}
 
 	return n;

@@ -127,6 +127,8 @@ run)
 	# ACL 은 파일이 있으면 켜진 것이다. 켜고 끄는 것은 시작할 때만 정해지므로, 어떤
 	# 내용으로 떴는지 적어 둔다 — ztgate_ctl 이 지금 파일과 비교해 재시작이 필요한지 안다.
 	if [ -f "$ETC/acl.conf" ]; then
+		# host= 규칙의 주소. ztgate-hosts.timer 가 풀어 쓴다 (ADR 0016). 파일이 없으면 이름 규칙은 아직 아무것에도 맞지 않는다.
+		args=(-H "$ETC/acl-hosts" "${args[@]}")
 		args+=("$ETC/acl.conf")
 		sha256sum < "$ETC/acl.conf" | cut -d' ' -f1 > /run/ztgate/acl.applied
 	else

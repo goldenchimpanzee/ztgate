@@ -958,6 +958,68 @@ def acl_tests(srv, acl_path):
     expect("fragments: a later tcp one (no tcp rule)", verdict(frag(6, 2, False, looks_like(53)), idx), "denied")
 
 
+def host_tests(dev_path):
+    """목적지를 이름으로 쓴 규칙 (host=, ADR 0016). 주소는 -H 파일에서 붙고, 그 파일을 바꾸고
+    다시 읽으면 판정과 내려 주는 경로가 따라 바뀐다."""
+    work = tempfile.mkdtemp(prefix="hosts.")
+    acl_path, hosts_path = os.path.join(work, "acl.conf"), os.path.join(work, "acl-hosts")
+    with open(acl_path, "w") as f:
+        f.write("10.0.0.0/24 host=git.corp.example icmp any allow\n"
+                "10.0.0.0/24 host=Wiki.Corp.Example udp 53 allow\n")
+    with open(hosts_path, "w") as f:
+        f.write("# ztgate_hosts.py\ngit.corp.example 10.0.0.1 10.50.0.7\n")
+
+    srv = Server(dev_path, acl_path, opts=["-H", hosts_path])
+    c = Client()
+    server_ip = socket.inet_aton("10.0.0.1")
+    seq = [500]
+
+    def verdict(inner, idx):
+        seq[0] += 1
+        before = len(srv.text())
+        c.send(data(idx, None, inner))
+        time.sleep(0.3)
+        c.drain()
+        new = srv.text()[before:]
+        return "denied" if "[deny]" in new else "passed" if "[udp->tun]" in new else "no trace"
+
+    def hosts(text):
+        with open(hosts_path, "w") as f:
+            f.write(text)
+        srv.reload()
+
+    def refreshed(idx):
+        c.send(keepalive(idx))
+        r = c.recv()
+        return config(r[2]) if r and r[0] == KEEPALIVE else describe(r)
+
+    ping = lambda: echo_request(TUN_IP, server_ip, seq[0])
+    udp = lambda port: udp_packet(TUN_IP, server_ip, port, seq[0])
+    try:
+        idx = session(c)
+        expect("host: icmp to an address of git.corp.example", verdict(ping(), idx), "passed")
+        expect("host: wiki not resolved yet, udp/53 matches nothing", verdict(udp(53), idx), "denied")
+        expect("host: the log says the name is not resolved",
+               "host wiki.corp.example not resolved yet" in srv.text(), True)
+        # 터널 대역 안의 주소(10.0.0.1)는 경로가 필요 없다. 밖의 주소만 /32 로.
+        expect("host: each address outside the tunnel is a /32 route",
+               c.config, "10.0.0.3/24 mtu 1400 routes 10.50.0.7/32")
+
+        hosts("git.corp.example 10.50.0.8\nwiki.corp.example 10.0.0.1\n")
+        expect("host: git moved away from 10.0.0.1, icmp denied", verdict(ping(), idx), "denied")
+        expect("host: wiki resolved to 10.0.0.1, udp/53 passes", verdict(udp(53), idx), "passed")
+        expect("host: the open session learns the new address",
+               refreshed(idx), "10.0.0.3/24 mtu 1400 routes 10.50.0.8/32")
+
+        hosts("git.corp.example 10.50.0.999\n")
+        expect("host: broken address file, previous rules stay", verdict(udp(53), idx), "passed")
+        expect("host: the broken file is named in the log", "bad address '10.50.0.999'" in srv.text(), True)
+    finally:
+        srv.stop()
+        subprocess.run(["rm", "-rf", work])
+    return srv
+
+
 def config_tests(srv, acl_path, dev_path):
     """서버가 터널 설정을 정책에서 뽑아 내려 주는지. ACL 을 켠 서버로 돌린다."""
     c = Client()
@@ -1707,6 +1769,10 @@ def acl_loader_tests(dev_path):
         ("acl: misspelled protocol (tpc)", "10.0.0.0/24 10.20.0.0/16 tpc 443 allow", "parse error at line 1"),
         ("acl: port list (80,443)", "10.0.0.0/24 10.20.0.0/16 tcp 80,443 allow", "parse error at line 1"),
         ("acl: port range with a typo (1000-2ooo)", "10.0.0.0/24 10.20.0.0/16 tcp 1000-2ooo allow", "parse error at line 1"),
+        ("acl: host name with an underscore", "10.0.0.0/24 host=git_corp tcp 443 allow", "bad host name 'git_corp'"),
+        ("acl: host name label starting with -", "10.0.0.0/24 host=-git.corp tcp 443 allow", "bad host name"),
+        ("acl: fulltunnel on a host rule", "10.0.0.0/24 host=git.corp.example any any allow fulltunnel",
+         "fulltunnel is only for allow rules with dst any"),
     ]
     for name, text, want in cases:
         fd, path = tempfile.mkstemp(prefix="acl.", suffix=".conf")
@@ -2584,6 +2650,8 @@ def main():
         finally:
             srv.stop()
             logs.append(srv.text())
+        write_devices(path, LINE1, LINE2)
+        logs.append(host_tests(path).text())
         # 사용자 로그인을 받는 서버 (-u). 시험용 IdP 의 키로 토큰을 만든다.
         idp_dir = tempfile.mkdtemp(prefix="idp.")
         mint.make_keys(idp_dir)

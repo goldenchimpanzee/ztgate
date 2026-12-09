@@ -57,6 +57,12 @@ static void fuzz_file(int (*load)(const char *), const uint8_t *data, size_t n)
 	unlink(path);
 }
 
+/* 주소 파일(-H) 없이 읽는다. host= 규칙은 이름만 확인하고 주소는 붙지 않는다. */
+static int acl_load_alone(const char *path)
+{
+	return acl_load(path, NULL);
+}
+
 static void fuzz_tokens(const char *line)
 {
 	posture_req_t pr;
@@ -118,7 +124,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 		}
 		if (n > 0 && in[0] & 1) {
 			acl_init(RULES_DEFAULT);
-			fuzz_file(acl_load, in, n);
+			fuzz_file(acl_load_alone, in, n);
 		}
 		else {
 			device_init(DEVICES_DEFAULT);

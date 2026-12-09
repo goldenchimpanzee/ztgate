@@ -1874,6 +1874,7 @@ int main(int argc, char *argv[])
 	const char *idp_path = NULL;
 	const char *dns_path = NULL;
 	const char *key_path = NULL;
+	const char *hosts_path = NULL;
 	int nd;
 	struct epoll_event ev, events[MAX_EVENTS];
 	struct sockaddr_in6 local_addr;
@@ -1901,7 +1902,7 @@ int main(int argc, char *argv[])
 		return serverkey_generate(argv[2]) == 0 ? 0 : 1;
 	}
 
-	while ((opt = getopt(argc, argv, "s:n:m:a:e:u:d:k:L:S:D:R:w:t:r:Fv")) != -1) {
+	while ((opt = getopt(argc, argv, "s:n:m:a:e:u:d:k:H:L:S:D:R:w:t:r:Fv")) != -1) {
 		if (opt == 's') {
 			status_path = optarg;
 		}
@@ -1916,6 +1917,9 @@ int main(int argc, char *argv[])
 		}
 		else if (opt == 'k') {
 			key_path = optarg;
+		}
+		else if (opt == 'H') {
+			hosts_path = optarg;
 		}
 		else if (opt == 'a') {
 			if (audit_open(optarg) < 0) {
@@ -2015,7 +2019,7 @@ int main(int argc, char *argv[])
 	}
 
 	if (argc != 3 && argc != 4) {
-		fprintf(stderr, "usage: %s [-s status-socket] [-a audit-log] [-e enroll-file] [-u idp-file] [-d dns-file] [-k server-key] [-n tunnel-prefix-len] [-m tunnel-mtu] [-L session-lifetime-sec] [-S sessions] [-D devices] [-R acl-rules] [-w workers] [-r auth-per-sec] [-F] [-t tcp-port] [-v] <port> <device-file> [acl-file]\n", argv[0]);
+		fprintf(stderr, "usage: %s [-s status-socket] [-a audit-log] [-e enroll-file] [-u idp-file] [-d dns-file] [-k server-key] [-H acl-hosts] [-n tunnel-prefix-len] [-m tunnel-mtu] [-L session-lifetime-sec] [-S sessions] [-D devices] [-R acl-rules] [-w workers] [-r auth-per-sec] [-F] [-t tcp-port] [-v] <port> <device-file> [acl-file]\n", argv[0]);
 		fprintf(stderr, "       -L: re-key every session after this many seconds (default %d)\n", SESSION_LIFETIME_SEC);
 		fprintf(stderr, "       -S: concurrent sessions the table holds (default %d, at most %d);\n", PEERS_DEFAULT, PEERS_LIMIT);
 		fprintf(stderr, "           when full, a new session takes the slot of the one idle longest\n");
@@ -2029,6 +2033,8 @@ int main(int argc, char *argv[])
 		fprintf(stderr, "       -e: pending enrollments; with it the server adds devices to <device-file> itself\n");
 		fprintf(stderr, "       -u: accept user logins (JWT) from the identity provider this file describes\n");
 		fprintf(stderr, "       -d: internal DNS pushed to clients ('server <ip>' and 'domain <name>' lines)\n");
+		fprintf(stderr, "       -H: addresses of the names in host= ACL rules ('name addr addr ...' lines,\n");
+		fprintf(stderr, "           written by ztgate_hosts.py); read with the ACL\n");
 		fprintf(stderr, "       -k: the server key; needed for p256: devices and for enrollment (-e)\n");
 		fprintf(stderr, "       %s genkey <server-key>   make the server key once\n", argv[0]);
 		fprintf(stderr, "       -n, -m: what the tun device is configured with (default /24, mtu %d);\n", TUN_MTU);
@@ -2100,7 +2106,7 @@ int main(int argc, char *argv[])
 	}
 
 	if (argc == 4) {
-		int nr = acl_load(argv[3]);
+		int nr = acl_load(argv[3], hosts_path);
 		if (nr < 0) {
 			fprintf(stderr, "acl_load failed: %s\n", argv[3]);
 			return 1;
@@ -2292,7 +2298,7 @@ int main(int argc, char *argv[])
 			 * 생겼다고 도중에 켜면, 파일이 사라졌을 때 끄는 것도 받아 줘야 하고 그건
 			 * 설정 실수 하나로 전부 열리는 길이다. */
 			if (acl_enabled) {
-				int nr = acl_load(argv[3]);
+				int nr = acl_load(argv[3], hosts_path);
 				if (nr < 0) {
 					printf("acl: reload failed, keeping the previous rules\n");
 					audit_reload("acl", 0, 0);
