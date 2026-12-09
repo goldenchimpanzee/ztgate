@@ -46,6 +46,9 @@ answers = {
          "require": {"firewall": True}, "users": {"users": [], "groups": ["ops"]}},
         {"src": "any", "dst": "any", "proto": "any", "dport": "any", "action": "deny"}]},
     "audit": {"ok": True, "events": [{"time": "2026-10-25T00:00:00Z", "event": "session_open", "device": "abab"}]},
+    "serverkey_rotate_status": {"ok": True, "phase": "rotating", "public_key_devices": 2, "moved": 1, "old_key_kept": False,
+                                "not_moved": [{"id": "cd" * 16, "label": "db-connector", "tunnel_ip": "10.0.0.5", "connector": True}]},
+    "serverkey_rotate_finish": {"ok": True, "finished": True, "restarted": True, "moved": 2, "not_moved": []},
 }
 if os.environ.get("FAKE_IPV6"):
     answers["status"].update(tunnel6="fd5a:7467:6174::/64", acl={"enabled": True, "rules": 3, "ipv6_rules": False})
@@ -131,6 +134,14 @@ def main():
     expect("status, tunnel IPv6: no IPv6 rule is a warning", "ACL 에 IPv6 규칙이 없어 IPv6 는 모두 막힙니다" in out, True)
     code, out, _ = run("status")
     expect("status, no tunnel IPv6: neither", "IPv6" in out, False)
+
+    code, out, _ = run("serverkey")
+    expect("serverkey: status by default", last(), {"cmd": "serverkey_rotate_status"})
+    expect("serverkey: phase, counts and the connector not moved",
+           all(w in out for w in ("회전 중", "2대 중 옮긴 기기 1대", "db-connector", "예")), True)
+    code, out, _ = run("serverkey", "finish", "--force")
+    expect("serverkey finish --force: what goes to ztgate_ctl", last(), {"force": True, "cmd": "serverkey_rotate_finish"})
+    expect("serverkey finish: the old key is mentioned", (code, "server.key.old" in out), (0, True))
 
     code, out, err = run("status", extra={"FAKE_FAIL": "1"})
     expect("an error from ztgate_ctl: exit 1 and the reason on stderr",

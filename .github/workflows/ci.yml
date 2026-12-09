@@ -335,6 +335,7 @@ jobs:
           [ "$(sudo stat -c %U:%a /etc/ztgate/server.key)" = ztgate:600 ]
           sudo test -e /etc/ztgate/server.key.old -a ! -e /etc/ztgate/devices.conf.next
           ctl '{"cmd":"serverkey_rotate_status"}' | python3 -c 'import json,sys; r=json.load(sys.stdin); assert r["ok"] and r["phase"] == "idle" and r["old_key_kept"], r'
+          sudo ztgate serverkey | grep -q '회전 중이 아님'
           key=$(sudo sha256sum /etc/ztgate/server.key)
           test -x /usr/sbin/ztgate-sync && systemctl cat ztgate-sync.path > /dev/null
           sudo apt-get install -y -qq --reinstall ./out/ztgate-server_*.deb > /dev/null
