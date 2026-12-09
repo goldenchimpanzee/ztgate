@@ -22,7 +22,9 @@
 #include "proto.h"
 #include "policy.h"
 
-#define MAX_DEVICES 4096
+/* 기기 목록이 담을 수 있는 수. 서버를 띄울 때 정한다 (-D, server.env 의 MAX_DEVICES). */
+#define DEVICES_DEFAULT 4096
+#define DEVICES_LIMIT (1 << 20)
 #define CONNECTOR_MAX_NETS 4
 
 /* 서버가 준 nonce 에 클라이언트가 답해야 하는 시간. 같은 PC 에서 서명 한 번이면
@@ -55,7 +57,12 @@ typedef struct device {
 	uint64_t nonce_used;
 } device_t;
 
-void device_init(void);
+/* 기기 max 대를 담을 표를 잡고 비운다 (1..DEVICES_LIMIT). 이미 잡은 크기와 같으면 비우기만 한다.
+ * 메모리가 없거나 범위 밖이면 -1. */
+int device_init(int max);
+
+/* device_init 에 준 수. */
+int device_capacity(void);
 
 /* 읽은 기기 수를 돌려준다. 파일을 못 읽거나 형식이 틀리면 -1 이고, 그때는 이전에
  * 읽어 둔 목록이 그대로 남는다. 진행 중이던 핸드셰이크의 nonce 는 사라진다. */

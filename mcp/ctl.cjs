@@ -43,8 +43,8 @@ const AUDIT_EVENTS = ['session_open', 'session_close', 'auth_denied', 'access', 
 /* 감사 로그는 계속 자란다. 통째로 읽지 않고 끝에서 이만큼만 본다. */
 const AUDIT_TAIL_BYTES = 4 * 1024 * 1024;
 
-/* server/include 의 값과 같아야 한다. */
-const MAX_DEVICES = 4096;
+/* server/include 의 값과 같아야 한다. 기기 수는 server.env 의 MAX_DEVICES 가 정한다 (envLimit). */
+const DEVICES_DEFAULT = 4096;
 const MAX_RULES = 1024;
 const MAX_PENDING = 256;	/* server/include/enroll.h */
 const ENROLL_REQS_MAX = 256;	/* server/src/enroll.c 의 REQS_MAX (끝의 NUL 포함) */
@@ -278,6 +278,14 @@ function wantLabel(v) {
 }
 
 /* ---- 설정 파일 ------------------------------------------------------------ */
+
+/* server.env 에 적은 표의 크기 (MAX_DEVICES 등). service.sh 가 같은 값을 서버의 옵션으로 넘긴다.
+ * 적지 않았거나 숫자가 아니면 서버의 기본값이다. 바꾼 값은 서버를 다시 띄워야 서버에도 든다. */
+function envLimit(key, def) {
+	const v = readEnv()[key];
+
+	return /^[1-9][0-9]{0,7}$/.test(v || '') ? Number(v) : def;
+}
 
 function readEnv() {
 	const env = { PORT: '9000', TUN_IP: '10.0.0.1', PREFIX: '24', MTU: '1400' };
@@ -1204,8 +1212,10 @@ const COMMANDS = {
 		if (d.tunnel_ip === readEnv().TUN_IP) {
 			fail(`tunnel_ip ${d.tunnel_ip} is the server's own tunnel address`);
 		}
-		if (devices.length >= MAX_DEVICES) {
-			fail(`device list is full (max ${MAX_DEVICES})`);
+		const maxDevices = envLimit('MAX_DEVICES', DEVICES_DEFAULT);
+
+		if (devices.length >= maxDevices) {
+			fail(`device list is full (max ${maxDevices}, MAX_DEVICES in server.env)`);
 		}
 		if (devices.some((x) => x.id === d.id)) {
 			fail('a device with this id is already registered');
@@ -1274,8 +1284,10 @@ const COMMANDS = {
 		const code = newEnrollCode();
 		let tunnelIp = a.tunnel_ip;
 
-		if (devices.length + pending.length >= MAX_DEVICES) {
-			fail(`device list is full (max ${MAX_DEVICES}, counting pending enrollments)`);
+		const maxDevices = envLimit('MAX_DEVICES', DEVICES_DEFAULT);
+
+		if (devices.length + pending.length >= maxDevices) {
+			fail(`device list is full (max ${maxDevices}, counting pending enrollments; MAX_DEVICES in server.env)`);
 		}
 		if (pending.length >= MAX_PENDING) {
 			fail(`too many pending enrollments (max ${MAX_PENDING}); revoke one or wait for it to expire`);

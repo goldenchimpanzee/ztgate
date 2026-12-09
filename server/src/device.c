@@ -9,37 +9,38 @@
 #include "secure.h"
 #include "serverkey.h"
 
-static device_t devices[MAX_DEVICES];
+/* device_init 이 잡는다. 아래의 staged, 색인, connectors 도 같은 수(cap)만큼이다. */
+static int cap;
+static device_t *devices;
 static int ndevices;
 
 /* 파일은 여기에 먼저 읽고, 끝까지 문제없을 때만 위의 표로 옮긴다. 서버가 도는 중에
  * 다시 읽다가 중간 줄에서 실패했을 때 쓰던 목록이 반쯤 바뀐 채 남으면 안 된다. */
-static device_t staged[MAX_DEVICES];
+static device_t *staged;
 static int nstaged;
 
 /* 기기를 ID 와 터널 주소로 찾는 색인. 핸드셰이크, keepalive, 커넥터를 지나는 패킷마다
  * 기기를 찾으므로 목록을 훑지 않는다. 버킷마다 그 버킷에 든 자리를 next 로 잇는다
  * (-1 이 끝). 목록과 똑같이 읽는 동안에는 staged 쪽에 만들고, 끝까지 문제없을 때 옮긴다.
  * 읽는 동안의 색인은 같은 ID 나 같은 터널 주소가 두 번 나오는 것을 찾는 데도 쓴다. */
-#define DEVICE_BUCKETS (MAX_DEVICES * 2)
-_Static_assert((DEVICE_BUCKETS & (DEVICE_BUCKETS - 1)) == 0, "DEVICE_BUCKETS must be a power of two");
+static uint32_t nbuckets;	/* cap 의 두 배 이상인 2의 거듭제곱 */
 
 typedef struct device_index {
-	int32_t id_head[DEVICE_BUCKETS], id_next[MAX_DEVICES];
-	int32_t ip_head[DEVICE_BUCKETS], ip_next[MAX_DEVICES];
+	int32_t *id_head, *id_next;
+	int32_t *ip_head, *ip_next;
 } device_index_t;
 
 static device_index_t index_live, index_staged;
 
 /* 커넥터인 기기의 자리. 클라이언트가 보낸 패킷마다 그 목적지를 맡은 커넥터를 찾는데,
  * 커넥터는 기기 중 몇 대뿐이다. */
-static int32_t connectors[MAX_DEVICES];
+static int32_t *connectors;
 static int nconnectors;
 
 static uint32_t mix(uint32_t v)
 {
 	/* 터널 주소는 이어진 번호라 그대로 쓰면 아래 bit 만 다르다. 곱해서 섞는다 (Knuth). */
-	return ((v * 2654435761u) >> 7) & (DEVICE_BUCKETS - 1);
+	return ((v * 2654435761u) >> 7) & (nbuckets - 1);
 }
 
 static uint32_t id_bucket(const uint8_t id[DEVICE_ID_LEN])
@@ -57,8 +58,35 @@ static uint32_t ip_bucket(struct in_addr a)
 
 static void index_clear(device_index_t *x)
 {
-	/* 0xff 바이트로 채우면 int32_t 가 모두 -1 (빈 사슬)이 된다. */
-	memset(x, 0xff, sizeof(*x));
+	/* 0xff 바이트로 채우면 int32_t 가 모두 -1 (빈 사슬)이 된다. next 는 add 가 쓰기 전에 읽지 않는다. */
+	memset(x->id_head, 0xff, nbuckets * sizeof(*x->id_head));
+	memset(x->ip_head, 0xff, nbuckets * sizeof(*x->ip_head));
+}
+
+static void index_copy(device_index_t *dst, const device_index_t *src, int n)
+{
+	memcpy(dst->id_head, src->id_head, nbuckets * sizeof(*dst->id_head));
+	memcpy(dst->ip_head, src->ip_head, nbuckets * sizeof(*dst->ip_head));
+	memcpy(dst->id_next, src->id_next, (size_t)n * sizeof(*dst->id_next));
+	memcpy(dst->ip_next, src->ip_next, (size_t)n * sizeof(*dst->ip_next));
+}
+
+static void index_free(device_index_t *x)
+{
+	free(x->id_head);
+	free(x->id_next);
+	free(x->ip_head);
+	free(x->ip_next);
+	memset(x, 0, sizeof(*x));
+}
+
+static int index_alloc(device_index_t *x)
+{
+	x->id_head = malloc(nbuckets * sizeof(*x->id_head));
+	x->ip_head = malloc(nbuckets * sizeof(*x->ip_head));
+	x->id_next = calloc((size_t)cap, sizeof(*x->id_next));
+	x->ip_next = calloc((size_t)cap, sizeof(*x->ip_next));
+	return x->id_head && x->ip_head && x->id_next && x->ip_next ? 0 : -1;
 }
 
 static int32_t index_find_id(const device_index_t *x, const device_t *table, const uint8_t id[DEVICE_ID_LEN])
@@ -97,12 +125,38 @@ static void index_add(device_index_t *x, const device_t *table, int32_t slot)
 	x->ip_head[b] = slot;
 }
 
-void device_init(void)
+int device_init(int max)
 {
-	memset(devices, 0, sizeof(devices));
+	if (max < 1 || max > DEVICES_LIMIT) {
+		return -1;
+	}
+	if (max != cap) {
+		free(devices);
+		free(staged);
+		free(connectors);
+		index_free(&index_live);
+		index_free(&index_staged);
+		cap = max;
+		for (nbuckets = 2; nbuckets < (uint32_t)cap * 2; nbuckets <<= 1) {
+		}
+		devices = calloc((size_t)cap, sizeof(*devices));
+		staged = calloc((size_t)cap, sizeof(*staged));
+		connectors = calloc((size_t)cap, sizeof(*connectors));
+		if (!devices || !staged || !connectors || index_alloc(&index_live) < 0 ||
+				index_alloc(&index_staged) < 0) {
+			cap = 0;
+			return -1;
+		}
+	}
 	ndevices = 0;
 	index_clear(&index_live);
 	nconnectors = 0;
+	return 0;
+}
+
+int device_capacity(void)
+{
+	return cap;
 }
 
 static int hex_val(char c)
@@ -321,8 +375,8 @@ int device_load(const char *path)
 			goto fail;
 		}
 
-		if (nstaged >= MAX_DEVICES) {
-			fprintf(stderr, "device: too many devices (max %d)\n", MAX_DEVICES);
+		if (nstaged >= cap) {
+			fprintf(stderr, "device: too many devices (max %d, -D / MAX_DEVICES)\n", cap);
 			goto fail;
 		}
 
@@ -379,9 +433,9 @@ int device_load(const char *path)
 
 	fclose(fp);
 
-	memcpy(devices, staged, sizeof(devices));
+	memcpy(devices, staged, (size_t)nstaged * sizeof(*devices));
 	ndevices = nstaged;
-	index_live = index_staged;
+	index_copy(&index_live, &index_staged, nstaged);
 
 	nconnectors = 0;
 	for (i = 0; i < ndevices; i++) {

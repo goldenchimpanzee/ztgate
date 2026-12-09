@@ -121,7 +121,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 			fuzz_file(acl_load, in, n);
 		}
 		else {
-			device_init();
+			device_init(DEVICES_DEFAULT);
 			fuzz_file(device_load, in, n);
 		}
 		break;

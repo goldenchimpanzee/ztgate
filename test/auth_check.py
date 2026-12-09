@@ -2121,7 +2121,17 @@ def capacity_tests(path):
         expect("capacity: -S %s refused" % bad,
                p.returncode != 0 and b"invalid number of sessions" in p.stdout, True)
 
-    srv = Server(path, opts=["-n", "16", "-S", "8"])
+    # 기기 목록의 크기 (-D). path 에는 SCALE_DEVICES 대가 있다.
+    for bad in ("0", "1048577", "x"):
+        p = subprocess.run([SERVER, "-D", bad, str(PORT), path], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        expect("capacity: -D %s refused" % bad,
+               p.returncode != 0 and b"invalid number of devices" in p.stdout, True)
+    p = subprocess.run([SERVER, "-n", "16", "-D", str(SCALE_DEVICES - 1), str(PORT), path],
+                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    expect("capacity: a list longer than -D is refused at start",
+           p.returncode != 0 and b"too many devices (max %d" % (SCALE_DEVICES - 1) in p.stdout, True)
+
+    srv = Server(path, opts=["-n", "16", "-S", "8", "-D", str(SCALE_DEVICES)])
     try:
         c = Client()
         idxs = []
