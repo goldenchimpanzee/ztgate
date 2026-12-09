@@ -967,6 +967,12 @@ async function status() {
 			st.uptime_sec = live.uptime_sec;
 			st.sessions = live.sessions;
 			st.counters = live.counters;
+			/* 터널 안 IPv6 (ADR 0018): 서버의 대역과, ACL 에 IPv6 규칙이 있는지. 대역이 있는데 규칙이 없으면
+			 * IPv6 는 모두 막힌다. */
+			st.tunnel6 = live.tunnel6 === undefined ? null : live.tunnel6;
+			if (live.acl && live.acl.ipv6_rules !== undefined) {
+				st.acl.ipv6_rules = live.acl.ipv6_rules;
+			}
 		}
 		st.recent_rejections = rejections(u.InvocationID);
 	} else if (u.ActiveState === 'failed') {

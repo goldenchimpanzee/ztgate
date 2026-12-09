@@ -15,6 +15,7 @@
 #include "common.h"
 #include "peer.h"
 #include "acl.h"
+#include "tun6.h"
 #include "device.h"
 #include "status.h"
 #include "flow.h"
@@ -154,7 +155,17 @@ static void build(int acl_enabled)
 	}
 
 	put("{\"uptime_sec\":%ld,\"devices\":%d,", (long)(now - started_at), device_count());
-	put("\"acl\":{\"enabled\":%s,\"rules\":%d},", acl_enabled ? "true" : "false", acl_count());
+	put("\"acl\":{\"enabled\":%s,\"rules\":%d,\"ipv6_rules\":%s},", acl_enabled ? "true" : "false", acl_count(),
+			acl_has_ipv6() ? "true" : "false");
+	/* 터널 안 IPv6 의 대역 (-6). 없으면 null. ipv6_rules 가 false 인데 이것이 있으면 IPv6 는 모두 막힌다. */
+	if (tun6_enabled()) {
+		char p6[64];
+
+		put("\"tunnel6\":\"%s\",", tun6_prefix_str(p6));
+	}
+	else {
+		put("\"tunnel6\":null,");
+	}
 
 	put("\"counters\":{\"handshake_ok\":%llu,", (unsigned long long)stats.handshake_ok);
 	put("\"deny_unknown_device\":%llu,", (unsigned long long)stats.deny[DENY_UNKNOWN_DEVICE]);

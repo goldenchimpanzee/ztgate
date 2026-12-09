@@ -47,6 +47,8 @@ answers = {
         {"src": "any", "dst": "any", "proto": "any", "dport": "any", "action": "deny"}]},
     "audit": {"ok": True, "events": [{"time": "2026-10-25T00:00:00Z", "event": "session_open", "device": "abab"}]},
 }
+if os.environ.get("FAKE_IPV6"):
+    answers["status"].update(tunnel6="fd5a:7467:6174::/64", acl={"enabled": True, "rules": 3, "ipv6_rules": False})
 print(json.dumps(answers.get(req["cmd"], {"ok": False, "error": "unknown command"})))
 '''
 
@@ -123,6 +125,12 @@ def main():
     code, out, _ = run("audit", "-n", "5", "-e", "session_open")
     expect("audit: what goes to ztgate_ctl", last(), {"lines": 5, "event": "session_open", "cmd": "audit"})
     expect("audit: one line per event", "session_open" in out and "device=abab" in out, True)
+
+    code, out, _ = run("status", extra={"FAKE_IPV6": "1"})
+    expect("status, tunnel IPv6: the prefix on the counters line", "터널 IPv6 fd5a:7467:6174::/64" in out, True)
+    expect("status, tunnel IPv6: no IPv6 rule is a warning", "ACL 에 IPv6 규칙이 없어 IPv6 는 모두 막힙니다" in out, True)
+    code, out, _ = run("status")
+    expect("status, no tunnel IPv6: neither", "IPv6" in out, False)
 
     code, out, err = run("status", extra={"FAKE_FAIL": "1"})
     expect("an error from ztgate_ctl: exit 1 and the reason on stderr",

@@ -2399,6 +2399,9 @@ def tunnel6_tests(path):
                    send(data(idx, None, echo6_request(me, server6, 4))), "prohibited6")
         expect("ipv6 acl: ...and the log says there are no IPv6 rules",
                "the acl has no IPv6 rules" in srv.text()[before:], True)
+        st = srv.status()
+        expect("ipv6 acl: the status shows the prefix and that no rule is IPv6",
+               (st["tunnel6"], st["acl"]["ipv6_rules"]), (TUN6 + "/64", False))
         check_data("ipv6 acl: ...while IPv4 passes", send(data(idx, None, echo_request(TUN_IP, socket.inet_aton("10.0.0.1"), 5))),
                    "echo reply")
 
@@ -2406,6 +2409,7 @@ def tunnel6_tests(path):
         srv.reload()
         check_data("ipv6 acl: an IPv6 rule (icmp is ICMPv6 there)",
                    send(data(idx, None, echo6_request(me, server6, 6))), "echo6 reply")
+        expect("ipv6 acl: ...and the status says there is one", srv.status()["acl"]["ipv6_rules"], True)
         # 막힌 IPv4 에는 서버가 ICMP 금지(type 3 code 13)로 답한다 (send_prohibited).
         check_data("ipv6 acl: ...and does not open IPv4", send(data(idx, None, echo_request(TUN_IP, socket.inet_aton("10.0.0.1"), 7))),
                    "DATA (not an echo reply)")
@@ -2457,6 +2461,7 @@ def tunnel6_tests(path):
                (c.send(data(idx, None, echo6_request(me, server6, 5))), c.recv())[1], "no response")
     expect("ipv6: ...and says why", "the server has no IPv6 prefix (-6)" in srv.text(), True)
     expect("ipv6: ...and the config has no IPv6 address", c.config, "10.0.0.3/24 mtu 1400 routes -")
+    expect("ipv6: ...and the status has no prefix", srv.status()["tunnel6"], None)
     srv.stop()
     return srv
 
