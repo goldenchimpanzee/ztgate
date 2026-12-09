@@ -7,6 +7,7 @@
 코드 검수에서 찾은 결함을 고치고, 세션 키를 끊지 않고 바꿉니다. 프로토콜은 v10 으로 오르고 Windows IPC 의 버전은 그대로입니다. **서버를 먼저 올립니다.** v10 서버는 v9 클라이언트도 받지만, v9 서버는 v10 클라이언트를 `VERSION` 으로 돌려보냅니다 ([ADR 0012](docs/decisions/0012-version-compat.md)). **올리기 전에 `acl.conf`, `idp.conf`, `dns.conf` 를 봅니다.** 서버가 이 셋을 더 엄격하게 읽게 되어(아래 "바뀜"), 전에 받던 파일을 이제 통째로 거부할 수 있습니다. 뜰 때 거부하면 서버는 1 로 끝나고 서비스는 다시 올리지 않습니다. 다시 읽을 때 거부하면 이전 설정을 그대로 씁니다.
 
 ### 바뀜
+- **처음 쓰는 사람 시험 준비물.** 설치, 초대 링크로 등록, 접속, 차단과 복구, 업데이트의 다섯 과제와 진행 순서([docs/trial/scenarios.md](docs/trial/scenarios.md)), 관찰 기록 양식, 시험 뒤에 서버의 시험 기기와 코드를 지우는 `tools/trial/reset_server.py` 와 PC 를 깔린 적 없는 상태로 돌리는 `tools/trial/reset-pc.ps1`.
 - **서명한 Windows 클라이언트는 같은 게시자가 서명한 MSI 로만 업데이트합니다** ([ADR 0009](docs/decisions/0009-signed-update-manifest.md)의 덧붙임). 서비스의 실행 파일에 Authenticode 서명이 있으면 받은 MSI 도 서명이 맞고 서명한 인증서의 이름이 같아야 설치합니다. 서명 없이 빌드한 판은 전처럼 매니페스트의 서명만 봅니다. 지금 릴리스는 인증서가 없어 서명하지 않습니다.
 - **서명한 apt / dnf 저장소를 만듭니다.** 릴리스 때 CI 가 서버와 커넥터 패키지로 GPG 서명한 저장소를 GitHub Pages 에 올리고(`tools/repo/build_repo.sh`), 서버는 `apt upgrade` / `dnf upgrade` 로 새 버전을 받을 수 있습니다. dnf 저장소는 `repomd.xml` 과 rpm 을 모두 서명합니다. 서명 키는 저장소 Secrets 의 `ZTGATE_REPO_GPG_KEY` 이고, 없으면 올리지 않습니다. CI 는 매번 버리는 키로 저장소를 만들어 apt 와 dnf 가 설치하는지, 다른 키와 바뀐 rpm 을 거절하는지 봅니다(`tools/repo/check_repo.sh`).
 - **한 대역에 커넥터를 여럿 둘 수 있습니다** ([ADR 0017](docs/decisions/0017-connector-redundancy.md)). 같은 `connector=` 대역의 커넥터를 더 올리면, 서버가 살아 있는 커넥터(25초 안에 무엇이든 보낸 것) 중에서 (클라이언트, 목적지) 주소 쌍마다 하나를 골라 보냅니다. 하나가 죽으면 그 커넥터의 쌍만 다른 커넥터로 옮기고, 돌아오면 다시 받습니다. 전에는 목록에서 앞의 커넥터만 쓰여, 그 커넥터가 멈추면 대역 전체가 끊겼습니다. 기기 목록의 형식과 프로토콜은 그대로입니다.
