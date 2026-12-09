@@ -32,6 +32,8 @@
 #  11. IPv6 -> veth 양쪽에 IPv6 주소를 붙이고, 서버의 IPv6 주소로 붙어 터널(IPv4)이 그대로 된다.
 #  13. 터널 안 IPv6 -> 서버를 -6 으로 다시 띄우면 클라이언트의 tun 에 IPv6 주소와 경로(전체 터널의
 #      ::/1, 8000::/1 포함)가 붙고, ping6 이 터널로 오가며, ACL 이 막은 IPv6 에는 '관리상 금지'가 온다.
+#      커넥터가 IPv6 내부망(connector=fd00:e2e:77::/64)도 맡아 NAT66 으로 내보내고, 내부망에서 시작한
+#      IPv6 연결은 막는다.
 #
 # 사용자 네임스페이스 안에서는 nft 규칙셋이 그 네임스페이스의 것이라 방화벽 포스처를
 # 마음대로 켜고 끌 수 있다. 실제 장비에서는 그 장비의 nftables / firewalld 를 읽는다.
@@ -579,6 +581,11 @@ any           any        any   any  deny
 ${P6}/64      any        any   any  allow  fulltunnel
 EOF
 chmod 600 "$WORK/acl6.conf"
+# 커넥터가 IPv6 내부망도 맡는다. 자원(ns3)에는 터널 대역으로 가는 경로가 없다 — 답이 오면 NAT66 을 지난 것이다.
+RES6=fd00:e2e:77::5
+sed -i "s|connector=198.51.100.0/24|connector=198.51.100.0/24 connector=$NET6|" "$DEVICES"
+in_con ip -6 addr add fd00:e2e:77::1/64 dev v-lan nodad
+in_res ip -6 addr add "$RES6/64" dev v-res nodad
 kill "$SRV_PID"; wait "$SRV_PID" 2>/dev/null
 before=$(ip -o link show type tun | awk -F': ' '{print $2}')
 stdbuf -oL "$SERVER" -v -k "$WORK/server.key" -6 "${P6}/64" "$PORT" "$DEVICES" "$WORK/acl6.conf" >> "$SLOG" 2>&1 &
@@ -605,6 +612,24 @@ check "tun6: IPv4 still goes through" ping_ok "$SRV_TUN"
 check "tun6: an IPv6 fulltunnel rule puts ::/1 and 8000::/1 on the tun" \
 	sh -c "nsenter -t $NS_PID -n --preserve-credentials ip -6 route show ::/1 | grep -q $CLI_IF && \
 nsenter -t $NS_PID -n --preserve-credentials ip -6 route show 8000::/1 | grep -q $CLI_IF"
+
+check "tun6: the server reads connector=$NET6" log_has "$SLOG" "connector: 198.51.100.0/24 $NET6"
+nsenter -t "$NS2_PID" -n --preserve-credentials "$CLIENT" -k "$WORK/connector" -i ztgate1 connector 192.0.3.1 "$PORT" v-lan \
+	> "$WORK/connector-v6.log" 2>&1 &
+CON_PID=$!
+check "tun6: the connector forwards the IPv6 tunnel prefix with NAT66" \
+	wait_for 10 log_has "$WORK/connector-v6.log" "[connector] forwarding ${P6}/64 -> v-lan"
+check "tun6: the client reaches $RES6 through the connector" in_cli ping -6 -c 1 -W 2 "$RES6"
+check "tun6: ...relayed by the server, not its own tun" log_has "$SLOG" "[udp->connector]"
+check "tun6: ...and the server log shows the IPv6 pair" log_has "$SLOG" "$CLI6 -> $RES6"
+in_res ip -6 route add "${P6}/64" via fd00:e2e:77::1
+check "tun6: the LAN cannot open IPv6 connections into the tunnel" \
+	sh -c "! nsenter -t $NS3_PID -n --preserve-credentials ping -6 -c 1 -W 1 $CLI6"
+in_res ip -6 route del "${P6}/64" via fd00:e2e:77::1
+kill "$CON_PID"; wait "$CON_PID" 2>/dev/null; CON_PID=
+check "tun6: the connector removes its ip6 table" \
+	sh -c "! nsenter -t $NS2_PID -n --preserve-credentials nft list table ip6 ztgate_connector6 2>/dev/null"
+check "tun6: ...and puts IPv6 forwarding back" test "$(in_con cat /proc/sys/net/ipv6/conf/all/forwarding)" = 0
 kill "$CLI_PID"; wait "$CLI_PID" 2>/dev/null; CLI_PID=
 
 echo

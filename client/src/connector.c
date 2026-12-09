@@ -10,10 +10,18 @@
 #include "posture.h"
 
 #define IP_FORWARD	"/proc/sys/net/ipv4/ip_forward"
+#define IP6_FORWARD	"/proc/sys/net/ipv6/conf/all/forwarding"
 #define TABLE		"ztgate_connector"
+#define TABLE6		"ztgate_connector6"
 
 static int active;
 static char saved_forward = '0';
+
+/* IPv6 (connector.h) */
+static int active6;
+static char saved_forward6 = '0';
+static char saved_ra = '\0';		/* lan 의 accept_ra 를 바꿨으면 원래 값 */
+static char ra_path[64];
 
 int connector_ifname_ok(const char *name)
 {
@@ -33,9 +41,9 @@ int connector_ifname_ok(const char *name)
 	return 1;
 }
 
-static int write_forward(char v)
+static int write_char(const char *path, char v)
 {
-	int fd = open(IP_FORWARD, O_WRONLY | O_CLOEXEC);
+	int fd = open(path, O_WRONLY | O_CLOEXEC);
 	int ok;
 
 	if (fd < 0) {
@@ -47,7 +55,84 @@ static int write_forward(char v)
 	return ok ? 0 : -1;
 }
 
-int connector_up(const char *tun_if, const char *lan_if, struct in_addr tun_net, int prefix)
+static int write_forward(char v)
+{
+	return write_char(IP_FORWARD, v);
+}
+
+/* 한 글자를 읽는다. 읽지 못하면 -1. */
+static int read_char(const char *path, char *v)
+{
+	int fd = open(path, O_RDONLY | O_CLOEXEC);
+	int ok;
+
+	if (fd < 0) {
+		return -1;
+	}
+	ok = read(fd, v, 1) == 1;
+	close(fd);
+	return ok ? 0 : -1;
+}
+
+static void down6(void)
+{
+	if (!active6) {
+		return;
+	}
+	nft_apply("delete table ip6 " TABLE6 "\n");
+	write_char(IP6_FORWARD, saved_forward6);
+	if (saved_ra != '\0') {
+		write_char(ra_path, saved_ra);
+		saved_ra = '\0';
+	}
+	active6 = 0;
+}
+
+static void up6(const char *tun_if, const char *lan_if, const uint8_t *net6)
+{
+	char rules[1024], net[INET6_ADDRSTRLEN];
+	char ra;
+
+	inet_ntop(AF_INET6, net6, net, sizeof(net));
+	snprintf(rules, sizeof(rules),
+		"table ip6 " TABLE6 "\n"
+		"delete table ip6 " TABLE6 "\n"
+		"table ip6 " TABLE6 " {\n"
+		"	chain forward {\n"
+		"		type filter hook forward priority 0; policy accept;\n"
+		"		iifname \"%s\" oifname \"%s\" accept\n"
+		"		iifname \"%s\" oifname \"%s\" ct state established,related accept\n"
+		"		iifname \"%s\" oifname \"%s\" drop\n"
+		"	}\n"
+		"	chain postrouting {\n"
+		"		type nat hook postrouting priority 100; policy accept;\n"
+		"		ip6 saddr %s/64 oifname \"%s\" masquerade\n"
+		"	}\n"
+		"}\n",
+		tun_if, lan_if, lan_if, tun_if, lan_if, tun_if, net, lan_if);
+
+	if (!active6) {
+		if (read_char(IP6_FORWARD, &saved_forward6) < 0) {
+			printf("[connector] ipv6 not forwarded: IPv6 is off on this machine\n");
+			return;
+		}
+		snprintf(ra_path, sizeof(ra_path), "/proc/sys/net/ipv6/conf/%s/accept_ra", lan_if);
+		if (read_char(ra_path, &ra) == 0 && ra == '1' && write_char(ra_path, '2') == 0) {
+			saved_ra = '1';
+		}
+	}
+	if (write_char(IP6_FORWARD, '1') < 0 || nft_apply(rules) < 0) {
+		printf("[connector] ipv6 not forwarded: could not turn on forwarding or the nft rules\n");
+		active6 = 1;
+		down6();
+		return;
+	}
+	active6 = 1;
+	printf("[connector] forwarding %s/64 -> %s (masquerade), replies only on the way back\n", net, lan_if);
+}
+
+int connector_up(const char *tun_if, const char *lan_if, struct in_addr tun_net, int prefix,
+		const uint8_t *tun_net6)
 {
 	char rules[1024];
 	char net[INET_ADDRSTRLEN];
@@ -102,6 +187,13 @@ int connector_up(const char *tun_if, const char *lan_if, struct in_addr tun_net,
 	printf("[connector] forwarding %s/%d -> %s (masquerade), replies only on the way back\n",
 			net, prefix, lan_if);
 
+	if (tun_net6 != NULL) {
+		up6(tun_if, lan_if, tun_net6);
+	}
+	else {
+		down6();
+	}
+
 	return 0;
 }
 
@@ -113,4 +205,5 @@ void connector_down(void)
 	nft_apply("delete table ip " TABLE "\n");
 	write_forward(saved_forward);
 	active = 0;
+	down6();
 }

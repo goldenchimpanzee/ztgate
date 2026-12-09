@@ -213,8 +213,12 @@ static int connector_apply(client_t *c)
 	struct in_addr net;
 	uint8_t p = c->net.applied.prefix_len;
 
+	uint8_t net6[16];
+
 	net.s_addr = c->net.applied.tun_ip & htonl(0xFFFFFFFFu << (32 - p));
-	return connector_up(c->net.ifname, c->lan_if, net, p);
+	memcpy(net6, c->net.applied.tun_ip6, 8);
+	memset(net6 + 8, 0, 8);
+	return connector_up(c->net.ifname, c->lan_if, net, p, c->net.applied.prefix6_len != 0 ? net6 : NULL);
 }
 
 static int handshake(client_t *c)
@@ -400,8 +404,9 @@ static int deliverable6(const client_t *c, const uint8_t *ip)
 {
 	const net_config_t *a = &c->net.applied;
 
+	/* 커넥터는 내부망의 답을 보낸다. 출발지는 내부망 주소이고, 서버가 커넥터의 대역인지 본다. */
 	return a->prefix6_len != 0 && ip[24] != 0xff && !(ip[24] == 0xfe && (ip[25] & 0xc0) == 0x80) &&
-		memcmp(ip + 8, a->tun_ip6, 16) == 0;
+		(c->lan_if != NULL || memcmp(ip + 8, a->tun_ip6, 16) == 0);
 }
 
 /* TUN -> UDP */
@@ -873,12 +878,15 @@ static int run(client_t *c, const char *ifname)
 				case HS_OK: {
 					uint32_t old_ip = c->net.applied.tun_ip;
 					uint8_t old_prefix = c->net.applied.prefix_len;
+					uint8_t old_ip6[16];
 
+					memcpy(old_ip6, c->net.applied.tun_ip6, 16);
 					if (apply_session_config(c) < 0) {
 						goto out;
 					}
 					if (c->lan_if != NULL && (c->net.applied.tun_ip != old_ip ||
-							c->net.applied.prefix_len != old_prefix) && connector_apply(c) < 0) {
+							c->net.applied.prefix_len != old_prefix ||
+							memcmp(c->net.applied.tun_ip6, old_ip6, 16) != 0) && connector_apply(c) < 0) {
 						goto out;
 					}
 					c->denied = 0;
