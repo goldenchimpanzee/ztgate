@@ -243,6 +243,15 @@ jobs:
           echo "::notice title=iperf3::$(enc < bench-out/iperf.md)"
           cat bench-out/iperf.md >> "$GITHUB_STEP_SUMMARY"
 
+      # 세션 키를 5초마다 바꾸며 ping 을 초당 100개 보내 잃는 것이 있는지 본다 (ADR 0015).
+      # 한 번도 끊지 않고 바꾸지 못했으면 실패한다.
+      - name: Packet loss while re-keying (tools/loadgen/rekey.sh)
+        run: |
+          sudo tools/loadgen/rekey.sh bench-out
+          enc() { sed -e 's/%/%25/g' | sed -e ':a;N;$!ba;s/\n/%0A/g'; }
+          echo "::notice title=rekey::$(enc < bench-out/rekey.md)"
+          cat bench-out/rekey.md >> "$GITHUB_STEP_SUMMARY"
+
       - uses: actions/upload-artifact@v4
         if: always()
         with:
