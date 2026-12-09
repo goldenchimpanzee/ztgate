@@ -600,6 +600,72 @@ static void send_prohibited(int32_t sock, peer_t *peer, const uint8_t *orig, int
 	}
 }
 
+/* send_prohibited 의 IPv6 판: ICMPv6 목적지 도달 불가, code 1 "관리상 금지" (RFC 4443 3.1). 출발지와
+ * 속도 제한은 IPv4 와 같다. ICMPv6 오류(type 128 아래)와 뒷조각에는 답하지 않는다. 원래 패킷은
+ * ICMP6_QUOTE_LEN 바이트까지 담는다 — 받는 쪽 커널은 앞의 머리로 연결을 찾고, 1280 을 넘지 않는다. */
+#define ICMP6_QUOTE_LEN 256
+
+static void send_prohibited6(int32_t sock, peer_t *peer, const uint8_t *orig, int len, const ip_pkt_t *pk)
+{
+	uint8_t pkt[PKT_OVERHEAD + IPPKT_V6_HDR + 8 + ICMP6_QUOTE_LEN];
+	uint8_t sumbuf[40 + 8 + ICMP6_QUOTE_LEN];
+	uint8_t *ip = pkt + PKT_HDR_LEN;
+	uint8_t *icmp = ip + IPPKT_V6_HDR;
+	time_t now = mono_now();
+	uint16_t sum;
+	int quote, plen, n;
+
+	if (pk->later_frag || (pk->proto == IPPROTO_NUM_ICMPV6 && (!pk->has_icmp || pk->icmp_type < 128))) {
+		return;
+	}
+	if (peer->icmp_at != now) {
+		peer->icmp_at = now;
+		peer->icmp_n = 0;
+	}
+	if (peer->icmp_n >= ICMP_DENY_PER_SEC) {
+		return;
+	}
+	peer->icmp_n++;
+
+	quote = len < ICMP6_QUOTE_LEN ? len : ICMP6_QUOTE_LEN;
+	plen = 8 + quote;
+
+	memset(ip, 0, IPPKT_V6_HDR + 8);
+	ip[0] = 0x60;
+	ip[4] = (uint8_t)(plen >> 8);
+	ip[5] = (uint8_t)plen;
+	ip[6] = IPPROTO_NUM_ICMPV6;
+	ip[7] = 64;			/* hop limit */
+	memcpy(ip + 8, orig + 24, 16);	/* 출발지 = 막힌 목적지 */
+	memcpy(ip + 24, orig + 8, 16);	/* 목적지 = 보낸 기기 */
+
+	icmp[0] = 1;			/* destination unreachable */
+	icmp[1] = 1;			/* communication with destination administratively prohibited */
+	memcpy(icmp + 8, orig, (size_t)quote);
+
+	/* 체크섬은 의사 머리(출발지, 목적지, 길이, 다음 머리)까지 덮는다. 의사 머리의 길이는 32비트이고
+	 * 다음 머리 앞 세 바이트는 0 이라, 출발지 | 목적지 | 0 0 len len | 0 0 0 58 의 40바이트와 같다. */
+	memcpy(sumbuf, ip + 8, 32);
+	memset(sumbuf + 32, 0, 8);
+	sumbuf[34] = (uint8_t)(plen >> 8);
+	sumbuf[35] = (uint8_t)plen;
+	sumbuf[39] = IPPROTO_NUM_ICMPV6;
+	memcpy(sumbuf + 40, icmp, (size_t)plen);
+	sum = inet_csum(sumbuf, (size_t)(40 + plen));
+	icmp[2] = (uint8_t)(sum >> 8);
+	icmp[3] = (uint8_t)sum;
+
+	n = peer_seal(peer, MSG_TYPE_DATA, pkt, sizeof(pkt), (size_t)(IPPKT_V6_HDR + plen));
+	if (n < 0) {
+		return;
+	}
+	peer->tx_packets++;
+	peer->tx_bytes += (uint64_t)(IPPKT_V6_HDR + plen);
+	if (net_send(sock, pkt, n, &peer->outer, peer->outer_len) < 0) {
+		perror("sendto icmp6");
+	}
+}
+
 /* 열려 있는 세션을 거절한다. 세션 키로 감싸므로 서버만 만들 수 있다 — 세션 번호를
  * 엿본 제3자가 가짜 거절로 남의 접속을 끊을 수 없다. 보낸 뒤 세션을 내리는 것은
  * 부르는 쪽의 일이다. */
@@ -1479,7 +1545,7 @@ static int verify_token(const char *idp_file)
  * 출발지는 이 세션의 IPv6 터널 주소여야 한다. 규칙 파일이 있으면 IPv4 와 같은 acl_check 로 판정한다 —
  * IPv6 규칙이 없으면 모두 막힌다 (기본 거부). 규칙 파일이 없으면 IPv4 처럼 터널 대역 안(서버와 다른
  * 기기)까지만 통과시킨다. 커넥터의 IPv6 는 4단계다. */
-static void udp_data6(int tun_fd, peer_t *peer, const uint8_t *ip, int n,
+static void udp_data6(int32_t sock, int tun_fd, peer_t *peer, const uint8_t *ip, int n,
 		const net_ep_t *src, socklen_t srclen)
 {
 	char sb[IPPKT_ADDR_STRLEN], db[IPPKT_ADDR_STRLEN];
@@ -1534,6 +1600,7 @@ static void udp_data6(int tun_fd, peer_t *peer, const uint8_t *ip, int n,
 		audit_access(peer, ip, n, 0, !acl_enabled ? "no_acl_file" :
 				verdict == ACL_DENY_POSTURE ? "posture" :
 				verdict == ACL_DENY_USER ? "user" : "acl");
+		send_prohibited6(sock, peer, ip, n, &pk);
 		PEER_UNLOCK(peer);
 		return;
 	}
@@ -1602,7 +1669,7 @@ static void udp_data(int32_t sock, int tun_fd, uint8_t *packet, size_t cap, int 
 
 	ip = packet + PKT_HDR_LEN;
 	if (n >= IPPKT_V6_HDR && IP_VERSION(ip) == 6) {
-		udp_data6(tun_fd, peer, ip, n, src, srclen);
+		udp_data6(sock, tun_fd, peer, ip, n, src, srclen);
 		return;
 	}
 	if (n < IP_MIN_HDR || IP_VERSION(ip) != 4){

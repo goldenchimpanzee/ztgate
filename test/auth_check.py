@@ -668,6 +668,8 @@ def describe_data(r):
         return "echo reply"
     if len(inner) >= 48 and inner[0] >> 4 == 6 and inner[6] == 58 and inner[40] == 129:
         return "echo6 reply"
+    if len(inner) >= 48 and inner[0] >> 4 == 6 and inner[6] == 58 and inner[40:42] == b"\x01\x01":
+        return "prohibited6"
     return "DATA (not an echo reply)"
 
 
@@ -2357,8 +2359,13 @@ def tunnel6_tests(path):
         check_data("ipv6: source is another device's address",
                    send(data(idx, None, echo6_request(other, server6, 2))), "no response")
         before = len(srv.text())
-        check_data("ipv6: outside the tunnel prefix, no acl file",
-                   send(data(idx, None, echo6_request(me, outside, 3))), "no response")
+        r = send(data(idx, None, echo6_request(me, outside, 3)))
+        check_data("ipv6: outside the tunnel prefix, no acl file (ICMPv6 prohibited back)", r, "prohibited6")
+        back = r[2] if r and r[2] else bytes(48)
+        pseudo = back[8:40] + struct.pack("!I3xB", len(back) - 40, 58)
+        expect("ipv6: ...from the blocked address, quoting the request, checksum valid",
+               (back[8:24], back[24:40], back[48:88] == echo6_request(me, outside, 3)[:40], checksum(pseudo + back[40:])),
+               (outside, me, True, 0))
         expect("ipv6: ...denied as outside the tunnel subnet",
                "fd00::1 proto=58" in srv.text()[before:] and "outside the tunnel subnet" in srv.text()[before:], True)
         allowed = [e for e in srv.events() if e["event"] == "access" and e["dst"] == TUN6 + "a00:1"]
@@ -2389,7 +2396,7 @@ def tunnel6_tests(path):
         idx = session(c)
         before = len(srv.text())
         check_data("ipv6 acl: only IPv4 rules, IPv6 is denied",
-                   send(data(idx, None, echo6_request(me, server6, 4))), "no response")
+                   send(data(idx, None, echo6_request(me, server6, 4))), "prohibited6")
         expect("ipv6 acl: ...and the log says there are no IPv6 rules",
                "the acl has no IPv6 rules" in srv.text()[before:], True)
         check_data("ipv6 acl: ...while IPv4 passes", send(data(idx, None, echo_request(TUN_IP, socket.inet_aton("10.0.0.1"), 5))),
