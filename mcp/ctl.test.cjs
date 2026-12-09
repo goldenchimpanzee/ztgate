@@ -40,6 +40,20 @@ test('acl_set: a host= name the server would refuse is refused', () => {
 	}
 });
 
+test('acl_set: IPv6 rules the server would refuse are refused', () => {
+	const cases = [
+		[{ src: '10.0.0.0/24', dst: 'fd00:20::/48', proto: 'tcp', dport: '22', action: 'allow' }, /different address families/],
+		[{ src: '10.0.0.0/24', dst: '10.1.0.0/16', proto: 'icmp6', action: 'allow' }, /icmp6 in an IPv4 rule/],
+		[{ src: 'any', dst: 'fd00::/129', proto: 'any', action: 'allow' }, /bad dst/],
+		[{ src: 'fe80::1%eth0', dst: 'any', proto: 'any', action: 'allow' }, /bad src/],
+		[{ src: 'any', dst: 'fd00:::1', proto: 'any', action: 'allow' }, /bad dst/],
+	];
+
+	for (const [rule, why] of cases) {
+		assert.throws(() => COMMANDS.acl_set({ rules: [rule] }), why, JSON.stringify(rule));
+	}
+});
+
 test('acl_set: a rule longer than an ACL line the server reads is refused', () => {
 	const rule = {
 		src: '255.255.255.255/32', dst: '255.255.255.255/32', proto: 'tcp', dport: '65535-65535', action: 'allow',

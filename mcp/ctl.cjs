@@ -161,20 +161,28 @@ function readAclHosts() {
 	return out;
 }
 
-function isCidr(s) {
+/* ACL 의 주소 칸: any 는 0, IPv4 는 4, IPv6 는 6, 틀리면 null. server/src/acl.c 의 parse_cidr 와 같다
+ * (IPv6 는 docs/decisions/0018-ipv6-in-tunnel.md). */
+function cidrFamily(s) {
 	if (s === 'any') {
-		return true;
+		return 0;
 	}
 	if (typeof s !== 'string') {
-		return false;
+		return null;
 	}
 
 	const [ip, bits, extra] = s.split('/');
-	if (extra !== undefined || !isIPv4(ip)) {
-		return false;
-	}
+	const family = isIPv4(ip) ? 4 : !ip.includes('%') && net.isIPv6(ip) ? 6 : 0;
+	const max = family === 4 ? 32 : 128;
 
-	return bits === undefined || (/^\d{1,2}$/.test(bits) && Number(bits) <= 32);
+	if (extra !== undefined || family === 0) {
+		return null;
+	}
+	return bits === undefined || (/^\d{1,3}$/.test(bits) && Number(bits) <= max) ? family : null;
+}
+
+function isCidr(s) {
+	return cidrFamily(s) !== null;
 }
 
 /* X(32) | Y(32) 빅엔디언 hex (lib/common/include/crypt.h 의 VPN_PUB_LEN). JWK 로 들이면 OpenSSL 이 곡선 위의
@@ -191,7 +199,7 @@ function isP256Point(hex) {
 }
 
 function isProto(s) {
-	return ['any', 'icmp', 'tcp', 'udp'].includes(s) ||
+	return ['any', 'icmp', 'icmp6', 'tcp', 'udp'].includes(s) ||
 		(typeof s === 'string' && /^\d{1,3}$/.test(s) && Number(s) <= 255);
 }
 
@@ -1438,11 +1446,19 @@ const COMMANDS = {
 			const dport = r && r.dport !== undefined ? r.dport : 'any';
 
 			if (!r || typeof r !== 'object') fail(`rule ${i}: must be an object`);
-			if (!isCidr(r.src)) fail(`rule ${i}: bad src '${r.src}' (a.b.c.d, a.b.c.d/n, any)`);
+			if (!isCidr(r.src)) fail(`rule ${i}: bad src '${r.src}' (a.b.c.d, a.b.c.d/n, an IPv6 address or prefix, any)`);
 			const host = hostDst(r.dst);
 
-			if (!isCidr(r.dst) && host === null) fail(`rule ${i}: bad dst '${r.dst}' (a.b.c.d, a.b.c.d/n, any, host=<name>)`);
-			if (!isProto(r.proto)) fail(`rule ${i}: bad proto '${r.proto}' (icmp, tcp, udp, any, 0-255)`);
+			if (!isCidr(r.dst) && host === null) {
+				fail(`rule ${i}: bad dst '${r.dst}' (a.b.c.d, a.b.c.d/n, an IPv6 address or prefix, any, host=<name>)`);
+			}
+			if (!isProto(r.proto)) fail(`rule ${i}: bad proto '${r.proto}' (icmp, icmp6, tcp, udp, any, 0-255)`);
+
+			/* 규칙 하나는 한 주소족이다. any 와 host= 는 어느 쪽에도 맞는다. */
+			const famSrc = cidrFamily(r.src);
+			const famDst = host === null ? cidrFamily(r.dst) : 0;
+			if (famSrc && famDst && famSrc !== famDst) fail(`rule ${i}: src and dst are different address families (IPv4 and IPv6)`);
+			if (r.proto === 'icmp6' && (famSrc || famDst) === 4) fail(`rule ${i}: icmp6 in an IPv4 rule (in IPv6 rules icmp is ICMPv6)`);
 			if (!isPort(dport)) fail(`rule ${i}: bad dport '${dport}' (n, lo-hi, any)`);
 			if (r.action !== 'allow' && r.action !== 'deny') fail(`rule ${i}: action must be allow or deny`);
 
