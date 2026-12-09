@@ -1787,14 +1787,16 @@ static void udp_in(int32_t sock, int tun_fd, uint8_t *packet, size_t cap, int n,
 		return;
 	}
 	if (h.version < PROTOCOL_VERSION_MIN || h.version > PROTOCOL_VERSION) {
+		/* 답하기 전에 센다. 답을 받은 쪽이 상태를 읽을 때 이미 세어져 있게 한다 (워커가 여럿이면
+		 * 상태 소켓은 다른 스레드가 쓴다). */
+		STAT_INC(version_mismatch);
+		LOG_LIMITED(LOG_DROP, "[drop] protocol v%u from a client (this server takes v%u..v%u)\n",
+				h.version, PROTOCOL_VERSION_MIN, PROTOCOL_VERSION);
 		/* 접속을 청하는 쪽에만 답한다. 그 밖의 종류는 버전마다 모양이 다르니 읽지 않는다. */
 		/* 답(VERSION_MSG_LEN)보다 짧은 요청에는 답하지 않는다 (증폭 없음). */
 		if (h.type == MSG_TYPE_REQ_HANDSHAKE && n >= (int)VERSION_MSG_LEN && auth_rate_ok(src)) {
 			send_version(sock, src, srclen);
 		}
-		LOG_LIMITED(LOG_DROP, "[drop] protocol v%u from a client (this server takes v%u..v%u)\n",
-				h.version, PROTOCOL_VERSION_MIN, PROTOCOL_VERSION);
-		STAT_INC(version_mismatch);
 		return;
 	}
 
